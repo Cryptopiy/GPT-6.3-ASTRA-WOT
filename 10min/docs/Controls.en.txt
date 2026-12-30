@@ -1,0 +1,10 @@
+RIVER SPRINT
+Open the HTML file in Edge or Chrome for the browser game. For the Windows build run RiverSprint-EN.exe. It requires .NET 10 Desktop Runtime x64 and Microsoft Edge WebView2 Runtime. In the garage press 4, then Enter to practice. Select missions with 1-4 or the arrow keys. Tab switches between the fast Swift and the armored Boar.
+
+W/S drive, A/D turn, mouse aims, left click fires. Q or left Shift toggles sights. M toggles the map, Esc pauses, R restarts, G returns to the garage. C centers the gun. In the Windows version X brakes, F8 toggles sound and F11 toggles fullscreen. In the browser you can also turn the turret with the arrow keys and shoot with Space.
+
+1. Hold the yellow area at the bridge for a total of six seconds.
+2. Survive for 90 seconds or destroy every opponent.
+3. Destroy all enemy tanks and drive past the northern line.
+4. Hit four practice targets. No return fire.
+The map faces north. Use the bridge and take cover behind houses.

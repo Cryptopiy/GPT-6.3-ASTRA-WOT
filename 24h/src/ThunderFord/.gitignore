@@ -1,0 +1,13 @@
+.godot/
+*.tmp
+*.log
+*.pdb
+*.autosave
+*.blend1
+__pycache__/
+*.pyc
+*.zip
+*.exe
+*.pck
+*.obj
+*.o

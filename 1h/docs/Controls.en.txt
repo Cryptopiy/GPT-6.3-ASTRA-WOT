@@ -1,0 +1,13 @@
+IRON VALE - Windows x64
+Start IronVale-EN.exe. The engine and data are embedded. In the garage press Q/E for the five areas, Tab for the tank and 1-4 to select a mission. Press 3, then Enter for the firing range. R resets practice targets. Press F1 for the in-game guide.
+
+1. Capture the point. Keep it clear for 13 seconds.
+2. Hold the line against two waves. Get back into the circle to interrupt capture.
+3. Practice on five stationary targets without return fire.
+4. Capture three points in sequence and resupply at each.
+Try the mill, rail siding, quarry, orchard and three bridges. The ford reduces speed.
+
+W/S drive, A/D steer, Space brakes. Aim with the mouse. Wait for the gun ring to catch up. LMB fires, RMB or Shift toggles sights. Scroll for zoom or camera distance. Hold C for free look. 1 selects armor piercing, 2 high explosive. Q lays smoke, F extinguishes fire and E speeds up repairs when stopped. X inspects crew and modules, Z changes view. Esc pauses. Press Esc then X to study the last hits. H toggles hints and F11 switches screen mode.
+
+M opens the live map. Click to plan a route, Shift-click to send your ally, right-click to clear. Drag to pan, scroll to zoom, Space to recenter.
+A lost track stops movement. A damaged breech prevents firing. Crew can swap seats. Aim for specific components and use HE to break cover.

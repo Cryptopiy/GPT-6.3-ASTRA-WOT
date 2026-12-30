@@ -1,0 +1,5 @@
+Build an independent tank combat game about a river crossing. Start with an empty folder. Use only this brief and the visual references. Do not copy code, models, textures or UI from other projects.
+
+Make a small 3D world with a bridge, road, farmyards and fields. Let the player choose a fast tank or a well-armored one. The four missions are to capture the crossing, defend a yard, fight along the north road and hit targets at a range. Add WASD, mouse control, sights, a minimap, enemy fire, victory, defeat and replay. Use Russian throughout.
+
+Deliver a standalone browser version and a Windows x64 app. Test offline startup, controls, pause, tank selection and restart.

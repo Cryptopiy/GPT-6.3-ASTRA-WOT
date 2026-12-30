@@ -1,0 +1,9 @@
+Create an original single-player 3D game called Thunder Ford for Windows x64 using Godot 4 with a Russian interface. Deliver full source and a standalone build.
+
+Offer two vehicles. Swift relocates quickly and fires often. Boar is slower and better protected. Beyond an autumn village are a bridge, a river, fields and a wooded ridge. Roads offer firing lines, low ground conceals flanking moves and the ford slows the tracks. Create a range, a crossing assault, defense and a raid with distinct victory conditions.
+
+Use the mouse for desired aim and a separate ring for actual gun direction. Add sights, ammo switching, reloading, smoke and a map with a route and wingman orders. Simulate component damage instead of a vehicle-wide health bar. Allow 3D inspection of hits after battle.
+
+Draw an original reference for each new object before creating it. Use Fury as a lighting reference and War Thunder for sight readability and vehicle weight. Make your own models, UI layout, sounds and map.
+
+Check full turret rotation, camera stability on bumps, collisions with fences, sectional building destruction and entering water. Smoke should not disrupt aiming. Explosion audio should finish playing on defeat. Play all missions, measure frame times and test the unpacked build.

@@ -1,0 +1,10 @@
+* text=auto
+*.bin binary
+*.png binary
+*.ico binary
+*.dat binary
+*.zip binary
+*.patch -text
+*.gd text eol=lf
+*.ps1 text eol=crlf
+*.html text eol=lf

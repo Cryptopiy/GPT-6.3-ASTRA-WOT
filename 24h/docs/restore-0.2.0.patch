@@ -1,0 +1,3738 @@
+--- a/BUILD.md
++++ b/BUILD.md
+@@ -11,7 +11,7 @@
+ Для проверки установите Python 3.9 или новее и откройте PowerShell в каталоге рядом с `verify.py`. В первой строке укажите свой путь к консольной версии Godot. Дополнительных пакетов Python для этой программы не нужно.
+ 
+ ```powershell
+-$godot = (Get-Command godot).Source
++$godot = 'C:\Godot\Godot_v4.7.2-stable_win64_console.exe'
+ python verify.py $godot
+ ```
+ 
+@@ -106,6 +106,6 @@
+ & $csc /nologo /target:winexe /platform:anycpu /langversion:5 /optimize+ /codepage:65001 /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /win32icon:ThunderFord\interface\start\emblem.ico '/out:Гром за рекой.exe' Launcher\Launcher.cs
+ ```
+ 
+-Поместите программу рядом с папкой `ThunderFord-0.3.0` на локальном диске. Внутри папки версии должна лежать подпапка `ThunderFord` с файлами EXE и PCK. После проверки сборки последним создайте файл `READY.txt` в корне папки версии. Перед обновлением или заменой файлов уберите отметку готовности. Используйте каталог, доступный для записи только доверенным пользователям.
++Поместите программу рядом с папкой `ThunderFord-0.2.0` на локальном диске. Внутри папки версии должна лежать подпапка `ThunderFord` с файлами EXE и PCK. После проверки сборки последним создайте файл `READY.txt` в корне папки версии. Перед обновлением или заменой файлов уберите отметку готовности. Используйте каталог, доступный для записи только доверенным пользователям.
+ 
+ Окно выбирает старшую готовую версию по трём числам. Примером служит порядок от 0.2.9 к 0.2.10. Клавиша F5 обновляет список. Игра запускается кнопкой «Запуск». Программе не нужен сетевой доступ. Сама игра может запускаться отдельно через `ThunderFord.exe`.
+--- a/ThunderFord/audio/engine.gd
++++ b/ThunderFord/audio/engine.gd
+@@ -38,8 +38,6 @@
+ var _dip:=0.
+ var _bus:StringName=&"Master"
+ var _stop_us:=-1
+-var _wreck:AudioStreamPlayer
+-var _tail_start_us:=0
+ 
+ func _load_bank()->void:
+ 	var f:=FileAccess.open(SOURCE,FileAccess.READ)
+@@ -172,22 +170,14 @@
+ 	if _bus==&"Master":return
+ 	# stop() fades the old voices over one mixer block. Even a same-frame
+ 	# restart must leave that block on the muted side of the game bus.
+-	var tail:=fade_down and _wreck!=null
+-	var allow:=_accepting() or tail
++	var allow:=_accepting()
+ 	var draining:=allow and _draining(_stop_us)
+-	set_process(draining or tail)
++	set_process(draining)
+ 	if allow and not draining:_stop_us=-1
+ 	AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),not allow or draining)
+ 
+ func _process(_dt:float)->void:
+-	if fade_down and _wreck!=null:
+-		# The simulation clock is frozen. Only travel delays use elapsed time.
+-		if not staged.is_empty():
+-			_arrivals(clock+(Time.get_ticks_usec()-_tail_start_us)*.000001)
+-		# Follow the actual pitched playback, including the first pending 3D mix.
+-		var pending:=_wreck.has_stream_playback() or not staged.is_empty() or one_shots.any(func(p):return p.playing)
+-		if not pending:_wreck=null
+-		elif _stop_us<0:return
++	# Enabled only until the first mix following a reset.
+ 	_sync_output()
+ 
+ func _drop_motor(i:int)->void:
+@@ -196,25 +186,20 @@
+ 	player.queue_free()
+ 	motors.erase(i)
+ 
+-func _stop_events(keep:AudioStreamPlayer=null)->void:
+-	_wreck=keep
+-	for p in one_shots:
+-		if keep==null or p.stream!=bank.eruption:p.stop()
+-	for p in operator_fx:
+-		if p!=keep:p.stop()
+-	# Only blasts already in flight may arrive. Never discharge a delayed gun.
+-	if keep!=null:staged=staged.filter(func(note):return note.key=="eruption")
+-	else:staged.clear()
+-
+-func _stop_voices(keep:AudioStreamPlayer=null)->void:
+-	if keep==null and _bus!=&"Master":AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),true)
+-	_stop_events(keep)
++func _stop_events()->void:
++	for p in one_shots:p.stop()
++	for p in operator_fx:p.stop()
++	staged.clear()
++
++func _stop_voices()->void:
++	if _bus!=&"Master":AudioServer.set_bus_mute(AudioServer.get_bus_index(_bus),true)
++	_stop_events()
+ 	for p in streams.values():
+ 		p.stop()
+ 		p.volume_db=FLOOR_DB
+ 	for i in motors.keys():_drop_motor(i)
+ 	_dip=0.
+-	if running and keep==null:_stop_us=Time.get_ticks_usec()
++	if running:_stop_us=Time.get_ticks_usec()
+ 
+ func clear()->void:
+ 	_stop_voices()
+@@ -281,23 +266,7 @@
+ 	_hold_loops(true)
+ 	AudioServer.unlock()
+ 
+-func finish_battle()->void:
+-	# A second UI refresh must neither stop nor restart a terminal blast.
+-	if fade_down and _wreck!=null:return
+-	if _wreck==null or not _wreck.has_stream_playback():
+-		hold(true)
+-		return
+-	_tail_start_us=Time.get_ticks_usec()
+-	fade_down=true
+-	AudioServer.lock()
+-	_stop_voices(_wreck)
+-	_sync_output()
+-	AudioServer.unlock()
+-
+ func hold(value:bool)->void:
+-	if _wreck!=null:
+-		if fade_down:_stop_voices()
+-		_wreck=null
+ 	if value==fade_down:
+ 		# A strict hold (e.g. focus loss) overrides even a pending release.
+ 		if value:_sync_output()
+@@ -312,21 +281,19 @@
+ func _db(gain:float)->float:
+ 	return clampf(linear_to_db(maxf(.00001,gain*volume)),FLOOR_DB,-1.)
+ 
+-func inside(key:String,gain:float=.4,speed:=1.)->AudioStreamPlayer:
+-	if not _accepting() or (menu and key!="switch") or not bank.has(key):return null
++func inside(key:String,gain:float=.4,speed:=1.)->void:
++	if not _accepting() or (menu and key!="switch") or not bank.has(key):return
+ 	# Leave a little space in the running gear for transients in the cab.
+ 	match key:
+ 		"main","heavy","punch","clang","glance":_dip=maxf(_dip,.28)
+ 		"seat","load","hiss","pass":_dip=maxf(_dip,.21)
+ 	emitted+=1
+ 	var player:=operator_fx[slot2]
+-	if player==_wreck:_wreck=null
+ 	slot2=(slot2+1)%operator_fx.size()
+ 	player.stream=bank[key]
+ 	player.volume_db=_db(gain)
+ 	player.pitch_scale=clampf(speed,.35,2.3)
+ 	if not muted:player.play()
+-	return player
+ 
+ func spot(key:String,pos:Vector3,gain:=.78,speed:=1.)->void:
+ 	if not _accepting() or menu or not bank.has(key) or staged.size()>=60:return
+@@ -334,12 +301,6 @@
+ 	if dist>680.:return
+ 	staged.append({"time":clock+maxf(0.,(dist-11.)/342.),"key":key,"pos":pos,"gain":gain,"speed":speed})
+ 	
+-func _arrivals(now:float)->void:
+-	for i in range(staged.size()-1,-1,-1):
+-		if staged[i].time<=now:
+-			_discharge(staged[i])
+-			staged.remove_at(i)
+-
+ func _discharge(note:Dictionary)->void:
+ 	emitted+=1
+ 	var player:=one_shots[slot]
+@@ -409,7 +370,7 @@
+ 			if victim==0:inside(cue,.68,variation)
+ 			else:spot(cue,at,.69 if victim>=0 else .52,variation)
+ 		"wreck":
+-			if me:_wreck=inside("eruption",.75,.87)
++			if me:inside("eruption",.75,.87)
+ 			else:spot("eruption",at,.9,.89)
+ 		"smoke":
+ 			if me:inside("hiss",.44,.82)
+@@ -494,7 +455,10 @@
+ 	mix=lerpf(mix,.27 if menu else (.76 if optic else 1.),minf(dt*7.,1.))
+ 	_air=lerpf(_air,.023 if optic and not menu else .046,minf(dt*7.,1.))
+ 	_dip*=exp(-dt*5.)
+-	_arrivals(clock)
++	for i in range(staged.size()-1,-1,-1):
++		if staged[i].time<=clock:
++			_discharge(staged[i])
++			staged.remove_at(i)
+ 	var s:Dictionary=units[0]
+ 	_running_gear(s,dt,throttle,wet)
+ 	_layer("air",_air,.88+.08*sin(.51*clock))
+--- a/ThunderFord/command.gd
++++ b/ThunderFord/command.gd
+@@ -97,7 +97,6 @@
+ 	add_child(effects)
+ 	effects.build(cfg.quality)
+ 	land.broken.connect(effects.breakage)
+-	land.crumbling.connect(effects.house_break)
+ 	land.broken.connect(audio.shatter)
+ 	army=Node3D.new()
+ 	add_child(army)
+@@ -144,13 +143,9 @@
+ 
+ func _sync_audio()->void:
+ 	# The result camera moves, but its shells and vehicle states are frozen.
+-	if focused and screen==Mode.RESULT:audio.finish_battle()
+-	else:audio.hold(not focused or not _motion_allowed())
++	audio.hold(not focused or screen==Mode.RESULT or not _motion_allowed())
+ 
+ func apply_options(geometry:=false)->void:
+-	var samples:=Viewport.MSAA_2X if cfg.quality==2 else Viewport.MSAA_DISABLED
+-	var viewport:=get_viewport() if is_inside_tree() else null
+-	if viewport and viewport.msaa_3d!=samples:viewport.msaa_3d=samples
+ 	rig.sensitiv=cfg.sensitivity
+ 	rig.shake_amount=cfg.motion
+ 	rig.range_auto=cfg.auto_zero
+@@ -729,8 +724,6 @@
+ 	audio.report(e,units)
+ 	effects.on_event(e)
+ 	match e.kind:
+-		"ram":rig.bump(e.force)
+-		"sink":notify_driver("Машина затоплена",NEUTRAL,2.7)
+ 		"notice":notify_driver(e.text,NEUTRAL,2.65)
+ 		"fire":
+ 			if e.id==0:rig.trauma(.64,true)
+--- a/ThunderFord/director/observer.gd
++++ b/ThunderFord/director/observer.gd
+@@ -38,10 +38,6 @@
+ var _last_dir:=Vector3.ZERO
+ var _recovering:=false
+ var _inspected_gaze:=Vector3.ZERO
+-var _ride_y:=INF
+-var _ride_at:=Vector2.INF
+-var _ride_delta:=0.
+-var _ride_angle:=0.
+ const FIELDS:=[56.0,18.5,8.1]
+ const LENGTH:=1200.0
+ const CLEARANCE:=.53
+@@ -70,10 +66,6 @@
+ 	_last_dir=Vector3.ZERO
+ 	_recovering=false
+ 	_inspected_gaze=Vector3.ZERO
+-	_ride_y=INF
+-	_ride_at=Vector2.INF
+-	_ride_delta=0.
+-	_ride_angle=0.
+ 	pressure=0.
+ 	recoil=0.
+ 	roll=0.
+@@ -136,15 +128,6 @@
+ func _mount(base:Transform3D)->Vector3:
+ 	return base*Vector3(0.,2.97,-.25)+Vector3.UP*1.07
+ 
+-func _level_mount(base:Transform3D)->Vector3:
+-	var mount:=_mount(base)
+-	var forward:=-base.basis.z
+-	forward.y=0.
+-	var level:=base.origin+forward.normalized()*.25
+-	mount.x=lerpf(level.x,mount.x,.12)
+-	mount.z=lerpf(level.z,mount.z,.12)
+-	return mount
+-
+ func change_scope(tier:int,s:Dictionary)->void:
+ 	if free or tier==scope:return
+ 	stop_free()
+@@ -155,11 +138,11 @@
+ 		var base:Transform3D=s.pose
+ 		# The chase eye moves back along the NEW ray, through the mount.
+ 		# The arm length (including any wall compression) cancels out.
+-		var spot:=_level_mount(base) if tier==0 else base*Vector3(-.16,2.46,-.32)
++		var spot:=_mount(base) if tier==0 else base*Vector3(-.16,2.46,-.32)
+ 		var aim:=vehicle_aim-spot
+-		if aim.length_squared()>2.0 and aim.dot(gaze)>0. and not look_contact.is_empty() and look_contact.get("kind","")!="smoke" and (vehicle_aim-base.origin).dot(gaze)>3.:
++		if aim.length_squared()>2.0 and aim.dot(gaze)>0. and not look_contact.is_empty():
+ 			pan=atan2(-aim.x,-aim.z)
+-			tilt=clampf(asin(clampf(aim.normalized().y,-1.,1.)),-.82,.54)
++			tilt=asin(clampf(aim.normalized().y,-1.,1.))
+ 	scope=clampi(tier,0,2)
+ 	lens.fov=FIELDS[scope]
+ 	sight_cooldown=0.
+@@ -169,11 +152,6 @@
+ 	if firing:
+ 		recoil=1.
+ 		flash_t=.145
+-
+-# A single, damped pitch response to a broken obstacle. No repeated random
+-# shake while the tracks are still in contact with a wall.
+-func bump(strength:float)->void:
+-	_ride_delta=maxf(_ride_delta,clampf(strength,0.,1.)*.18)
+ 
+ func magnification()->float:
+ 	return tan(deg_to_rad(FIELDS[0]*.5))/tan(deg_to_rad(FIELDS[scope]*.5))
+@@ -237,40 +215,22 @@
+ 	if optic:
+ 		origin=base*Vector3(-.16,2.46,-.32)
+ 		_last_mount=Vector3.INF
+-		_ride_y=INF
+ 		near_cover=false
+-		desired_roll=clampf(-base.basis.x.y*.02,-.008,.008)
++		desired_roll=clampf(-base.basis.x.y*.14,-.05,.05)
+ 	else:
+-		mount=_level_mount(base)
+-		# Filter suspension travel, not steering. Re-anchor on a cut, so the
+-		# spring cannot drag the boom through a wall at the start of a sortie.
+-		var at:=Vector2(base.origin.x,base.origin.z)
+-		if not is_finite(_ride_y) or _ride_at.distance_squared_to(at)>4. or absf(mount.y-_ride_y)>1.4:
+-			_ride_y=mount.y
+-		elif dt>0.:
+-			_ride_y=lerpf(_ride_y,mount.y,1.-exp(-dt*9.))
+-		_ride_at=at
+-		var raw_mount:=_mount(base)
+-		mount.y=clampf(_ride_y,mount.y-.26,mount.y+.26)
++		mount=_mount(base)
+ 		origin=_chase(mount,gaze,land,dt)
+-		mount=raw_mount
+-		desired_roll=clampf(-base.basis.x.y*.06,-.022,.022)
++		desired_roll=clampf(-base.basis.x.y*.185,-.087,.087)
+ 	roll=lerpf(roll,desired_roll,1.-exp(-dt*4.8))
+ 	var speed_blend:=smoothstep(.5,13.,speed)
+-	var ride:float=shake_amount*speed_blend*(.000024 if optic else .00015)
+-	var sway:float=shake_amount*pressure*pressure*(.0023 if optic else .008)
++	var drive_noise:float=(.00055+.00156*speed_blend) if not optic else .00028*speed_blend
++	var jolts:float=pressure*pressure*(.0042 if optic else .014)
++	var sway:float=shake_amount*(drive_noise+jolts)
+ 	var kick:=shake_amount*recoil
+-	# Closed form of a critically damped spring. One bump returns to zero
+-	# without ringing at any render rate.
+-	var damp:=exp(-13.*dt)
+-	var slope:=_ride_delta+13.*_ride_angle
+-	_ride_angle=(_ride_angle+slope*dt)*damp
+-	_ride_delta=(_ride_delta-13.*slope*dt)*damp
+-	var dx:=sway*(sin(39.*phase)+.28*sin(57.*phase))+ride*.36*sin(7.1*phase)
+-	var dy:=sway*(cos(47.*phase)+.27*cos(29.*phase))+ride*sin(9.3*phase)
+-	dy-=shake_amount*_ride_angle*(.16 if optic else 1.)
++	var dx:=sway*(sin(88.*phase)+.4*sin(127.*phase))
++	var dy:=sway*(cos(104.*phase)+.39*cos(43.*phase))
+ 	origin-=gaze*kick*(.24 if not optic else .014)
+-	origin+=Vector3.UP*sway*1.30*sin(24.*phase)
++	origin+=Vector3.UP*sway*1.75*sin(37.*phase)
+ 	if not optic:
+ 		# Floor correction, recoil and vertical sway can move the eye off the
+ 		# original segment. Check the final pose before publishing either ray.
+@@ -302,24 +262,10 @@
+ 		var corrected:Vector3=vehicle_aim
+ 		if not range_auto:corrected=ray_origin+gaze*zero
+ 		elif distance>875.:corrected=ray_origin+gaze*875.
+-		# A chase camera can be up to 14.8 m behind the turret. Smoke is an
+-		# occluder, never a physical aim point. With a very near obstacle the
+-		# contact can even be behind the gun. Keep the commanded bearing in
+-		# both cases, but still display the honest obstruction and trace.
+-		var forward:=aim_dir(pan,0.)
+-		var pivot:Vector3=s.pose.origin
+-		var too_close:bool=(corrected-pivot).dot(forward)<4.7
+-		var opaque:bool=range_auto and look_contact.get("kind","")=="smoke"
+-		if too_close or opaque:
+-			target_angles=Vector2(pan,tilt)
+-			has_solution=false
+-		else:
+-			var sol:Dictionary=battle.solution(corrected)
+-			target_angles=Vector2(sol.get("yaw",pan),sol.get("pitch",tilt))
+-			has_solution=sol.get("in_range",true)
+-			if not target_angles.is_finite() or absf(angle_difference(pan,target_angles.x))>PI*.48:
+-				target_angles=Vector2(pan,tilt)
+-				has_solution=false
++		if distance<4.:corrected=ray_origin+gaze*6.
++		var sol:Dictionary=battle.solution(corrected)
++		target_angles=Vector2(sol.get("yaw",pan),sol.get("pitch",tilt))
++		has_solution=sol.get("in_range",true)
+ 		impact_pred=battle.trace(0,930.)
+ 		predicted=impact_pred.get("p",s.muzzle+s.direction*200.)
+ 	reticle_position=s.muzzle+s.direction*clampf(distance,8.,650.)
+--- a/ThunderFord/export_presets.cfg
++++ b/ThunderFord/export_presets.cfg
+@@ -21,14 +21,14 @@
+ custom_template/debug=""
+ custom_template/release=""
+ debug/export_console_wrapper=0
+-binary_format/embed_pck=true
++binary_format/embed_pck=false
+ binary_format/architecture="x86_64"
+-application/modify_resources=false
++application/modify_resources=true
+ application/icon="res://interface/start/emblem.ico"
+ application/product_name="Гром за рекой"
+ application/file_description="ThunderFord"
+-application/file_version="0.3.0.0"
+-application/product_version="0.3.0.0"
++application/file_version="0.2.0.0"
++application/product_version="0.2.0.0"
+ application/export_project_only=false
+ codesign/enable=false
+ texture_format/s3tc_bptc=true
+--- a/ThunderFord/forces/battle.gd
++++ b/ThunderFord/forces/battle.gd
+@@ -138,8 +138,7 @@
+ 	v.drive_mode = "Выбыл"
+ 	v.seats_wait = 0.0
+ 	v.stun = 0.0
+-	var loss:="sink" if v.flood >= Vehicle.FLOOD_TIME else "wreck"
+-	events.append({"kind": loss, "id": v.id, "p": v.pose.origin, "by": attacker, "reason": cause})
++	events.append({"kind": "wreck", "id": v.id, "p": v.pose.origin, "by": attacker, "reason": cause})
+ 	for other in vehicles:
+ 		if other.live:
+ 			other.plan_at = minf(other.plan_at, clock + 0.09 * other.id)
+@@ -278,14 +277,6 @@
+ 		if v.live:
+ 			v.drive(land, dt, cmd)
+ 	_contacts()
+-	var driver:=vehicles[0]
+-	if driver.active and driver.live:
+-		driver.water_step(land,dt)
+-		if driver.flood >= Vehicle.FLOOD_TIME - .000001:
+-			driver.flood = Vehicle.FLOOD_TIME
+-			wreck(driver,-1,"Машина затоплена")
+-		elif driver.contact_pulse>0.:
+-			events.append({"kind":"ram", "id":0, "p":driver.pose.origin,"force":driver.contact_pulse})
+ 	for v in vehicles:
+ 		if v.live and v.active:
+ 			v.aim(dt, controls if v.id == 0 else v.decision)
+--- a/ThunderFord/forces/lab/exercise.gd
++++ b/ThunderFord/forces/lab/exercise.gd
+@@ -115,9 +115,7 @@
+ 			alternate_post = Vector2.INF
+ 			blocked_view = 0.0
+ 			change_angle = false
+-		# A spotted target can be too close to depress the gun. A driver
+-		# with a loaded round should relocate instead of aiming forever.
+-		elif (focus < 0 or (cars[0].ready and not cmd.trigger and absf(speed) < 0.35)) and not cars[0].fixing:
++		elif focus < 0 and not cars[0].fixing:
+ 			blocked_view += 1.0/60.0
+ 		else:
+ 			blocked_view = 0.0
+--- a/ThunderFord/forces/vehicle.gd
++++ b/ThunderFord/forces/vehicle.gd
+@@ -39,14 +39,6 @@
+ var speed := 0.0
+ var angular := 0.0
+ var drift := 0.0
+-var depth := 0.0
+-var flood := 0.0
+-var flooded := false
+-var contact_pulse := 0.0
+-var _wader := false
+-var _real_land := false
+-var _land_checked := false
+-const FLOOD_TIME := 10.0
+ var belts := Vector2.ZERO
+ var springs := PackedFloat32Array()
+ var parts := {}
+@@ -208,7 +200,7 @@
+ 
+ 
+ func can_fire() -> bool:
+-	return live and active and not (depth > 0.05 and muzzle.y < 0.0) and not fixing and stun <= 0.0 and crew[1] >= 0 and not faults.has("gun") and not faults.has("breech") and loading <= 0.0 and stock[ammo] > 0
++	return live and active and not fixing and stun <= 0.0 and crew[1] >= 0 and not faults.has("gun") and not faults.has("breech") and loading <= 0.0 and stock[ammo] > 0
+ 
+ 
+ func cooldown(dt: float) -> bool:
+@@ -298,43 +290,14 @@
+ 
+ func _resolve_land(land, candidate: Vector2, forward: Vector2) -> Vector2:
+ 	# Three support circles keep the ends of the hull out of walls even during a pivot.
++	var center: Vector2 = land.resolve(candidate, 1.61)
+ 	var end := forward * 1.62
+-	if _wader:
+-		var allowed: Vector2 = land.resolve_hull(candidate, 1.61)
+-		allowed = land.resolve_hull(allowed + end, 1.57) - end
+-		return land.resolve_hull(allowed - end, 1.57) + end
+-	var center: Vector2 = land.resolve(candidate, 1.61)
+ 	center = land.resolve(center + end, 1.57) - end
+ 	center = land.resolve(center - end, 1.57) + end
+ 	return center
+ 
+ 
+-func water_step(land, dt:float) -> void:
+-	# Water accumulation continues at rest. Hysteresis stops the warning
+-	# flickering when a track rides over the edge of the gravel shelf.
+-	if not _wader:return
+-	depth = land.depth_at(p)
+-	var limit := 1.42 if type == 0 else 1.54
+-	if depth > limit:
+-		flooded = true
+-	elif depth < limit - .12:
+-		flooded = false
+-	if flooded:
+-		flood = minf(FLOOD_TIME, flood + dt)
+-	else:
+-		flood = maxf(0., flood - dt * (3. if depth < .55 else 1.6))
+-	if depth > 1.18 and blaze > 0.:
+-		blaze = 0.
+-		arson = -1
+-
+-
+ func drive(land, dt: float, cmd: Dictionary) -> void:
+-	if not _land_checked:
+-		_real_land = land.has_method("drive_surface") and land.drive_surface()
+-		_wader = id == 0 and _real_land
+-		_land_checked = true
+-	contact_pulse = 0.0
+-	if _wader:depth = land.depth_at(p)
+ 	var gas := clampf(cmd.get("throttle", 0.0), -1.0, 1.0)
+ 	var steer := clampf(cmd.get("steer", 0.0), -1.0, 1.0)
+ 	var stop: bool = fixing or cmd.get("brake", false)
+@@ -353,11 +316,6 @@
+ 			ground(land)
+ 		return
+ 	var grip: float = clampf(land.traction(p), 0.36, 1.1)
+-	var immersion := smoothstep(.18,1.83,depth)
+-	if immersion > 0.:
+-		# Tracks still bite into the river bed. Preserve enough reverse
+-		# traction to climb back out while the warning is active.
+-		grip = maxf(grip,.56 if type == 0 else .60)
+ 	var prior_speed := speed
+ 	var top := 13.6 if type == 0 else 10.8
+ 	if gas < 0.0:
+@@ -366,9 +324,6 @@
+ 	var reach := (0.55 + 0.45 * grip) * clampf(1.0 - uphill * 2.45, 0.35, 1.10)
+ 	if faults.has("fuel"):
+ 		reach *= 0.62
+-	if immersion > 0.:
+-		reach *= lerpf(1., .23 if gas >= 0. else .48, immersion)
+-		if absf(gas)>.01:reach = maxf(reach,.14 if gas > 0. else .26)
+ 	var requested := gas * reach * top * (1.0 - 0.32 * absf(steer))
+ 	var effort := 4.55 if type == 0 else 3.38
+ 	if gas * speed < 0.0 or absf(requested) < absf(speed):
+@@ -380,8 +335,6 @@
+ 	elif crew[0] != 0:
+ 		effort *= 0.86
+ 	speed = move_toward(speed, requested, dt * effort * grip)
+-	if immersion > 0. and absf(speed)>absf(requested):
+-		speed = move_toward(speed, requested, dt * immersion * (.9 + .051 * speed * speed))
+ 	var turn_rate := (0.91 if type == 0 else 0.71) / (1.0 + absf(speed) * 0.064)
+ 	var desired_turn := steer * turn_rate * sqrt(grip)
+ 	# A single bound track drags that side into the skid until the hull stops.
+@@ -396,17 +349,6 @@
+ 	var forward := Vector2(-sin(yaw), -cos(yaw))
+ 	var right := Vector2(-forward.y, forward.x)
+ 	var requested_position := p + (forward * speed + right * _side_speed) * dt
+-	if _real_land and (absf(speed) > .04 or absf(angular) > .06 or absf(gas) > .1):
+-		var motion := (forward * speed + right * _side_speed).normalized()
+-		if absf(speed) < .08 and absf(gas) > .1:motion = forward * signf(gas)
+-		var impact:Vector2 = land.hull_contact(requested_position, forward, motion, absf(speed), type==1, dt, gas*speed >= 0. and absf(gas)>.1)
+-		if impact.y > 0.:
+-			contact_pulse = impact.y
+-			speed *= 1. - impact.x
+-			_side_speed *= 1. - impact.x
+-			_surge = clampf(_surge - signf(speed) * impact.y * .031,-.05,.05)
+-			_heave -= impact.y * .046
+-			requested_position = p + (forward * speed + right * _side_speed) * dt
+ 	var dest := _resolve_land(land, requested_position, forward)
+ 	var actual := (dest - p) / dt
+ 	var correction := dest - requested_position
+@@ -424,7 +366,7 @@
+ 	p = dest
+ 	ground(land)
+ 	velocity = Vector3(actual.x, clampf((pose.origin.y - prior_y) / dt, -1.7, 1.7), actual.y)
+-	if not _real_land and (absf(speed) > 0.18 or absf(angular) > 0.06):
++	if absf(speed) > 0.18 or absf(angular) > 0.06:
+ 		land.rush(p, forward * (-1.0 if speed < 0.0 else 1.0), absf(speed), type == 1)
+ 
+ 
+@@ -488,7 +430,6 @@
+ 	display = {
+ 		"id": id, "team": team, "type": type, "pose": pose, "yaw": yaw,
+ 		"turn": turn, "lift": lift, "kick": kick, "velocity": velocity,
+-		"depth": depth, "flood": flood, "flooded": flooded, "contact_pulse": contact_pulse,
+ 		"speed": speed, "belts": belts, "springs": springs, "live": live,
+ 		"active": active, "seen": seen, "last_seen": last_seen, "age": age,
+ 		"crew": crew, "faults": faults, "blaze": blaze, "scars": scars,
+--- a/ThunderFord/interface/visor.gd
++++ b/ThunderFord/interface/visor.gd
+@@ -5,21 +5,6 @@
+ const DRIVE_TIPS:=["WASD"," Движение  ·  ","ПКМ"," Прицел  ·  ","ЛКМ"," Выстрел  ·  ","M"," Карта без паузы  ·  ","H"," Скрыть"]
+ const OPTIC_TIPS:=["Колесо"," Масштаб  ·  ","V"," Поправка  ·  ","C"," Удерживай для обзора  ·  ","ПКМ"," Выйти  ·  ","H"," Скрыть"]
+ const LOOK_TIPS:=["Отпусти ","C"," для наведения  ·  ","M"," Карта без паузы  ·  ","H"," Скрыть"]
+-# The only persistent graphics are the two existing optical gradients and
+-# these immutable outlines. All instruments are in the shared page coordinates.
+-const AMBER:=Color("ffc354")
+-const READY:=Color("a7e6c4")
+-const HALO:=Color("07100ecd")
+-const FACE:=Color("f8f1dc")
+-const WATER_NOTICE:=1.5 # Advisory depth only. The simulation owns flood time.
+-const FLOOD_SECONDS:=10.0
+-const KEYS:=["1","2","Q","F"]
+-const SUPPLIES:=["ББ","ОФ","Дым","Тушить"]
+-const CARDINAL:=["С","СВ","В","ЮВ","Ю","ЮЗ","З","СЗ"]
+-var _hull_outline:=PackedVector2Array([Vector2(-21,-44),Vector2(-15,-51),Vector2(15,-51),Vector2(21,-44),Vector2(21,49),Vector2(17,55),Vector2(-17,55),Vector2(-21,49),Vector2(-21,-44)])
+-var _turret_outline:=PackedVector2Array([Vector2(-17,-9),Vector2(-10,-18),Vector2(10,-18),Vector2(17,-9),Vector2(19,10),Vector2(12,19),Vector2(-12,19),Vector2(-19,10),Vector2(-17,-9)])
+-var _ap_nose:=PackedVector2Array([Vector2(6,-6),Vector2(15,-5),Vector2(24,-3),Vector2(32,0),Vector2(24,3),Vector2(15,5),Vector2(6,6),Vector2(6,-6)])
+-var _he_nose:=PackedVector2Array([Vector2(-1,-7),Vector2(12,-7),Vector2(18,-6),Vector2(26,-2.5),Vector2(26,2.5),Vector2(18,6),Vector2(12,7),Vector2(-1,7),Vector2(-1,-7)])
+ const REPAIR_SPEED_LIMIT:=.24 # Vehicle.cooldown starts work below this speed.
+ var compact_score:=FontVariation.new()
+ var vignette:GradientTexture2D
+@@ -52,9 +37,7 @@
+ 	match game.screen:
+ 		Mode.YARD:yard()
+ 		Mode.SORTIE:
+-			if game.planning:
+-				battle_map()
+-				_water(game.units[0],true)
++			if game.planning:battle_map()
+ 			else:_instruments()
+ 		Mode.BREAK:pause_menu()
+ 		Mode.RESULT:record_card()
+@@ -73,30 +56,30 @@
+ 	if cam.is_position_behind(p):return Vector2.INF
+ 	return cam.unproject_position(p)*Vector2(width,height)/cam.get_viewport().get_visible_rect().size
+ 
+-func _hair(a:Vector2,b:Vector2,tint:Color,weight:=1.4)->void:
+-	stroke(a,b,HALO,weight+2.)
+-	stroke(a,b,tint,weight)
+-
+ func _heading_ticks(view:float)->void:
+ 	var degrees:=fposmod(-rad_to_deg(view),360.)
+-	var first:=floori(degrees/5.)
+-	for i in range(first-9,first+11):
+-		var x:=mid.x+(i*5.-degrees)*5.04
+-		var a:=1.-smoothstep(165.,241.,absf(mid.x-x))
+-		if a<.02:continue
++	var k:=4.52
++	var py:=32.
++	var major:=[ "С","СВ","В","ЮВ","Ю","ЮЗ","З","СЗ" ]
++	for i in range(floori(degrees/5.)-11,floori(degrees/5.)+13):
++		var x:=mid.x+(i*5.-degrees)*k
+ 		var d:=posmod(i*5,360)
+-		if d%15==0 and a>.35:
+-			var label:String=CARDINAL[d/45] if d%45==0 else str(d)
+-			word(x,29.,label,16,Color(FACE,a),numeric,1,true)
+-		var p:=Vector2(x,36.)
+-		_hair(p,p+Vector2.DOWN*(12. if d%15==0 else 6.),Color(FACE,a),1.4)
+-	var tip:=Vector2(mid.x,44.)
+-	poly(PackedVector2Array([tip,tip+Vector2(-5,10),tip+Vector2(5,10)]),AMBER)
+-	word(mid.x,73.,"%03d°"%posmod(roundi(degrees),360),17,AMBER,numeric,1,true)
++		var a:=1.-smoothstep(148.,250.,absf(mid.x-x))
++		var c:=Color(BONE,a)
++		if d%15==0 and a>.42:
++			var label:=str(d)
++			if d%45==0:label=major[floori(d/45.)]
++			word(x,py,label,15,BONE,numeric,1,true)
++		var v:=Vector2(x,py+6.)
++		stroke(v,v+Vector2(0.,9. if d%15==0 else 4.),Color(BLACK,.76*a),3.)
++		stroke(v,v+Vector2(0.,9. if d%15==0 else 4.),c,1.2)
++	var tip:=Vector2(mid.x,py+10.)
++	poly(PackedVector2Array([tip,tip+Vector2(-4,8),tip+Vector2(4,8)]),GOLD)
++	word(mid.x,py+34.,"%03d°"%posmod(roundi(degrees),360),15,GOLD,numeric,1,true)
+ 
+ func _bearing_arrow(p:Vector3,caption:String,ink:Color,side:=false)->void:
+ 	var pos:=to_screen(p)
+-	var inner:=Rect2(116.,184.,width-232.,height-431.)
++	var inner:=Rect2(116.,154.,width-232.,height-383.)
+ 	var angle:float=atan2(-(p.x-game.camera.global_position.x),-(p.z-game.camera.global_position.z))
+ 	var offset:=wrapf(angle-game.rig.pan,-PI,PI)
+ 	var inside:=pos.is_finite() and inner.has_point(pos)
+@@ -196,93 +179,52 @@
+ 		if not Impact.contact(v,origin,origin+rig.gaze*reach).is_empty():return true
+ 	return false
+ 
+-# The view cross belongs to the camera. The small sight belongs to the bore,
+-# including parallax at the measured range. A trace hit is not a gun direction.
+-func _bore(s:Dictionary)->Vector2:
+-	var reach:=clampf(float(game.rig.distance),8.,650.)
+-	return to_screen(s.muzzle+s.direction*reach)
+-
+-func _loaded(s:Dictionary)->float:
+-	return 1.-clampf(float(s.loading)/maxf(.001,float(s.cycle)),0.,1.)
+-
+-func _gun_mark(s:Dictionary,optic:bool)->void:
+-	var p:=_bore(s)
+-	var tint:=READY if s.ready else AMBER
+-	var blocked:bool=s.stun>.01 or s.fixing or s.crew[1]<0 or s.faults.has("gun") or s.faults.has("breech")
+-	if blocked:tint=enemy
+-	var radius:=minf(height*.38,width*.34)
+-	var safe:=Rect2(mid-Vector2(width*.29,radius*.72),Vector2(width*.58,radius*1.44))
+-	if game.field_panel:
+-		safe.position.x=440.
+-		safe.size.x=width*.79-440.
+-	if not p.is_finite() or not safe.has_point(p) or (optic and p.distance_to(mid)>radius):
+-		var v:=p-mid
+-		if not p.is_finite():
+-			var axis:Vector3=game.camera.global_basis.transposed()*s.direction
+-			v=Vector2(axis.x,-axis.y)
+-			if v.length_squared()<.0001:v=Vector2.DOWN
+-		var unit:=v.normalized()
+-		var dx:=safe.end.x-mid.x if unit.x>0. else mid.x-safe.position.x
+-		var extent:=minf(dx/maxf(.001,absf(unit.x)),safe.size.y*.5/maxf(.001,absf(unit.y)))
+-		var edge:=mid+unit*(minf(radius,extent) if optic else extent)
+-		for signum in [-1.,1.]:_hair(edge,edge-unit*10.+unit.orthogonal()*signum*6.,tint,2.)
+-		return
+-	var r:=9. if optic else 10.
+-	var spread:=clampf(game.rig.drift*height/(2.*tan(deg_to_rad(game.camera.fov*.5))),0.,28.)
+-	ring(p,r,HALO,3.6)
+-	ring(p,r,tint,1.65)
+-	for signum in [-1.,1.]:
+-		if spread>4.:
+-			var side:float=0. if signum>0. else PI
+-			ring(p,r+spread,Color(tint,.78),1.55,side-.33,side+.33)
+-		if blocked:
+-			_hair(p+Vector2(-4,-4.*signum),p+Vector2(4,4.*signum),tint)
+-		elif not optic or p.distance_squared_to(mid)>16.:
+-			_hair(p+Vector2(0,-2.5),p+Vector2(4.*signum,2.),tint,1.5)
+-
+ func _sight(optic:bool)->void:
+ 	var rig=game.rig
+ 	var vehicle:Dictionary=game.units[0]
+ 	var target:Dictionary=rig.look_contact
+ 	var impact:Dictionary=rig.impact_pred
++	var c:=Color(BONE,.9)
+ 	if optic:_glass_scale()
+ 	else:
+-		for dir in [Vector2.UP,Vector2.RIGHT,Vector2.DOWN,Vector2.LEFT]:
+-			_hair(mid+dir*7.,mid+dir*17.,FACE,1.9)
+-		disk(mid,2.15,HALO)
+-		disk(mid,1.15,FACE)
+-	_gun_mark(vehicle,optic)
+-	if vehicle.loading>0.:
+-		var radius:=30. if not optic else 25.
+-		var start:=-PI*.5
+-		var stop:=start+TAU*_loaded(vehicle)
+-		ring(mid,radius,HALO,4.8)
+-		ring(mid,radius,Color(BONE,.37),1.25)
+-		ring(mid,radius,AMBER,3.,start,stop)
+-		disk(mid+Vector2.RIGHT.rotated(stop)*radius,2.2,AMBER)
+-		var seconds:=ceilf(vehicle.loading*10.)*.1
+-		word(mid.x-48.,mid.y+(83. if optic else 39.),("%.1f с"%seconds).replace(".",","),16,AMBER,numeric,2,true)
++		compass_cross(mid,16.,INK)
++		compass_cross(mid,15.,BONE)
++		disk(mid,1.69,BONE)
++	var pos:=to_screen(rig.predicted)
+ 	if rig.free or rig.easing>.01:
+ 		word(mid.x,mid.y-85.,"СВОБОДНЫЙ ОБЗОР",15,GOLD,head,1,true)
+ 		return
+-	# Keep the ballistic point only for unobscured terrain or cover.
+-	var smoke:bool=target.get("kind","")=="smoke"
+-	if not smoke and not impact.is_empty() and int(impact.get("victim",-1))<0:
+-		var spot:=to_screen(rig.predicted)
+-		if spot.is_finite() and spot.distance_to(mid)<height*.23 and spot.distance_squared_to(mid)>25.:
+-			disk(spot,2.7,HALO)
+-			disk(spot,1.65,FACE)
++	if not pos.is_finite():
++		pos=to_screen(rig.reticle_position)
++	if pos.is_finite():
++		var edge:=Rect2(Vector2(109.,125.),Vector2(width-218.,height-274.))
++		var limited:=at_edge(edge,pos)
++		var rad:=clampf(8.+rig.drift*height/(2.*tan(deg_to_rad(game.camera.fov*.5))),9.,39.)
++		if not optic:rad=maxf(12.,rad)
++		var tint:=LIME if vehicle.ready else GOLD
++		if vehicle.stun>.01 or vehicle.fixing or vehicle.crew[1]<0 or vehicle.faults.has("gun") or vehicle.faults.has("breech"):tint=FAULT
++		if not edge.has_point(pos):
++			diamond(limited,8.,Color(INK,.7))
++			diamond(limited,8.,tint,false)
++		else:
++			ring(pos,rad,Color(INK,.68),3.2)
++			ring(pos,rad,tint,1.33)
++			if vehicle.loading>.001:
++				var u:=1.-clampf(vehicle.loading/maxf(.1,vehicle.cycle),0.,1.)
++				ring(pos,rad+3.,GOLD,2.25,-PI*.5,-PI*.5+TAU*u)
++			if not optic:disk(pos,1.7,tint)
+ 	var dist:=int(roundf(rig.distance))
+ 	var range_label:="—" if dist>930 or target.get("kind","")=="" else ("%d м"%dist)
+-	if smoke:range_label="Дым"
++	if target.get("kind","")=="smoke":range_label="Дым"
+ 	if optic:
+ 		word(mid.x+47.,mid.y+59.,range_label,19,BONE,numeric,0,true)
+ 		var sel:="АВТО" if rig.range_auto else "%d м"%roundi(rig.zero)
+ 		word(mid.x-47.,mid.y+59.,sel,16,GOLD,numeric,2,true)
+-		word(mid.x,mid.y-124.,"× %.1f"%rig.magnification(),15,BONE,numeric,1,true)
++		var mag:float=rig.magnification()
++		word(mid.x,mid.y-124.,"× %.1f"%mag,15,BONE,numeric,1,true)
+ 	else:
+-		word(mid.x+49.,mid.y+32.,range_label,17,FACE,numeric,0,true)
+-
++		word(mid.x+38.,mid.y+35.,range_label,16,c,numeric,0,true)
++	if vehicle.loading>0.:word(mid.x-38.,mid.y+(82. if optic else 35.),"%.1f с"%vehicle.loading,16,GOLD,numeric,2,true)
+ 	if _ally_in_sight():
+ 		var warning:="СОЮЗНИК В ПРИЦЕЛЕ"
+ 		var w:=measure(warning,16,head)+24.
+@@ -291,7 +233,7 @@
+ 		word(mid.x,mid.y-98.,warning,16,friend,head,1)
+ 	var obstacle:bool=impact.get("kind","") in ["stone","metal","wood","glass"]
+ 	var close_range:float=impact.get("distance",999.)
+-	if not smoke and obstacle and close_range<45. and close_range+14.<rig.distance and impact.get("victim",-1)==-1 and absf(angle_difference(vehicle.yaw+vehicle.turn,rig.target_angles.x))<.017:
++	if obstacle and close_range<45. and close_range+14.<rig.distance and impact.get("victim",-1)==-1 and absf(angle_difference(vehicle.yaw+vehicle.turn,rig.target_angles.x))<.017:
+ 		word(mid.x,mid.y+104.,"На пути преграда",15,GOLD,strong,1,true)
+ 	if rig.flash_t>0.:
+ 		var a:float=rig.flash_t/.145*.177
+@@ -317,153 +259,77 @@
+ 
+ func _task()->void:
+ 	var s:Dictionary=game.stats
+-	var mission:int=game.cfg.mission
+-	var x:=80.
+-	var title:String=Ops.MODES[mission].to_upper()
+-	var index:=str(s.wave if mission==1 else s.step+1)
+-	var color:=AMBER
+-	var progress:=clampf(float(s.progress),0.,1.)
+-	var text:=""
+-	if mission==3:
+-		index="П"
+-	elif mission==1:
+-		text="Волна %d из %d   /   %s"%[s.wave,s.waves,Ops.clock_text(s.remaining,true)]
+-		if progress>0.:
+-			text="Волна %d   /   Захват врагом  %d %%   /   %s"%[s.wave,roundi(progress*100.),Ops.clock_text(s.remaining,true)]
++	var cfg:Ops=game.cfg
++	var x:=37.
++	var y:=45.
++	var title:String=Ops.MODES[cfg.mission].to_upper()
++	wash(Rect2(0,13,486,103),Color(BLACK,.73),Color(BLACK,0.))
++	word(x,y,title,19,BONE,head,0,true)
++	word(width-39.,y+8.,Ops.clock_text(s.clock),18,BONE,numeric,2,true)
++	word(width-39.,y+34.,"Esc   Пауза",16,BONE,strong,2,true)
++	if cfg.mission==3:
++		block(x-14.,y-17.,3.,69. if cfg.hints else 44.,GOLD)
++		_range_progress(s,x,y+27.)
++		return
++	var p:Vector2=game.units[0].p
++	var d:float=p.distance_to(s.objective)
++	var text:String
++	var color:=GOLD
++	if cfg.mission==1:
++		text="Волна %d из %d   /   Осталось %s"%[s.wave,s.waves,Ops.clock_text(s.remaining,true)]
++		if s.progress>.01:
++			text="Захват врагом   %d %%"%roundi(s.progress*100.)
+ 			color=enemy
++	elif d>s.radius:
++		text=s.goal_name+"    /    %d м"%roundi(d)
++	elif s.contested:
++		text="Противник на рубеже"
++		color=enemy
+ 	else:
+-		var d:float=game.units[0].p.distance_to(s.objective)
+-		if d>s.radius:text="%s     %d м"%[s.goal_name,roundi(d)]
+-		elif s.contested:
+-			text="Противник на рубеже"
+-			color=enemy
+-		else:
+-			text="Захват   %d %%"%roundi(progress*100.)
+-			color=READY
+-	var pin:=Vector2(44.,44.)
+-	diamond(pin,19.,Color(INK,.65))
+-	diamond(pin,18.,color,false)
+-	word(pin.x,pin.y+6.,index,18,color,numeric,1,true)
+-	_hair(Vector2(71,24),Vector2(71,68),Color(BONE,.8),1.)
+-	word(x+4.,42.,title,21,FACE,head,0,true,328.)
+-	var line_y:=45. if game.cfg.show_fps else 35.
+-	word(width-35.,line_y+6.,Ops.clock_text(s.clock),18,FACE,numeric,2,true)
+-	word(width-35.,line_y+32.,"Esc   Пауза",16,BONE,strong,2,true)
+-	if mission==3:
+-		_range_progress(s,32.,84.)
+-		return
+-	word(x+4.,67.,text,17,FACE if color==AMBER else color,strong,0,true,minf(373.,mid.x-336.))
+-	# Three separately filled spans describe the raid's three capture points.
+-	var spans:=3 if mission==2 else 1
+-	var w:=228./spans
+-	for i in spans:
+-		var u:=1. if i<s.step else (progress if i==s.step else 0.)
+-		var a:=Vector2(x+4.+i*(w+6.),83.)
+-		_hair(a,a+Vector2.RIGHT*w,Color(FACE,.72),1.5)
+-		block(a.x,a.y-1.5,w*u,3.,color)
+-		var divisions:=20 if spans==1 else 5
+-		for j in range(divisions+1):
+-			var tick:=a+Vector2.RIGHT*w*j/divisions
+-			var half:=4. if j%5==0 else 2.4
+-			stroke(tick+Vector2.UP*half,tick+Vector2.DOWN*half,FACE,1.1)
+-
+-# Display-only speed bands in km/h. No simulated gearbox or speed changes.
+-func _drive_gear(speed:float)->String:
+-	var kph:=roundi(speed*3.6)
+-	if kph<0:return "R"
+-	if kph==0:return "N"
+-	if kph<8:return "1"
+-	if kph<16:return "2"
+-	if kph<25:return "3"
+-	if kph<35:return "4"
+-	return "5"
+-
+-func _local(p:Vector2,rotation:=0.)->void:
+-	draw_set_transform(p*scale_px,rotation,Vector2.ONE*scale_px)
+-
+-func _module(s:Dictionary,key:String,good:Color)->Color:
+-	if s.faults.has(key) or (key=="fuel" and s.blaze>0.):return enemy
+-	return good
+-
+-func _chassis(s:Dictionary,p:Vector2)->void:
+-	var az:=wrapf(float(game.rig.pan)-s.yaw,-PI,PI)
+-	var turn:=wrapf(-float(s.turn),-PI,PI)
+-	_local(p,az)
+-	# Hull and turret are independently oriented relative to the camera.
+-	# The arc shows their signed angular separation even in free look.
+-	var pivot:=Vector2.ZERO
+-	var end:=maxf(1.12,turn)
+-	var start:=minf(-1.12,turn)
+-	ring(pivot,82.,HALO,3.6,start-PI*.5,end-PI*.5)
+-	ring(pivot,82.,BONE,1.3,start-PI*.5,end-PI*.5)
+-	ring(pivot,82.,AMBER,2.5,minf(.0,turn)-PI*.5,maxf(.0,turn)-PI*.5)
+-	for i in range(-6,7):
+-		var n:=Vector2.UP.rotated(i*PI/18.)
+-		stroke(n*78.,n*(88. if i%3==0 else 85.),FACE,1.3)
+-	poly(_hull_outline,Color(INK,.81))
+-	draw_polyline(_hull_outline,BONE,1.65,true)
++		text="Захват   %d %%"%roundi(s.progress*100.)
++		color=LIME
++	block(x-14.,y-17.,3.,44.,color)
++	word(x,y+27.,text,17,color,strong,0,true,357.)
++	if cfg.mission==2:
++		for i in 3:
++			var u:float=1. if i<s.step else (s.progress if i==s.step else 0.)
++			block(x+i*87.,y+40.,82.,4.,Color(BONE,.26))
++			block(x+i*87.,y+40.,82.*u,4.,LIME)
++	elif s.progress>.0:
++		block(x,y+40.,252.,4.,Color(BONE,.29))
++		block(x,y+40.,252.*s.progress,4.,color)
++	
++func _dial(s:Dictionary)->void:
++	var p:=Vector2(102.,height-104.)
++	disk(p,74.,Color(BLACK,.63))
++	ring(p,69.,Color(BONE,.32),1.3)
++	for i in 32:
++		var dir:=Vector2.UP.rotated(TAU*i/32.)
++		stroke(p+dir*62.,p+dir*(56. if i%4==0 else 59.),Color(BONE,.61))
++	var az:float=s.yaw-game.rig.pan
++	var armor:=PackedVector2Array()
++	for v in [Vector2(-15,-29),Vector2(-11,-36),Vector2(11,-36),Vector2(15,-29),Vector2(15,32),Vector2(-15,32),Vector2(-15,-29)]:
++		armor.append(p+v.rotated(-az))
++	poly(armor.slice(0,6),Color(BONE,.34))
++	draw_polyline(armor,SOFT,1.45,true)
+ 	for j in 2:
+-		var signum:=j*2.-1.
+-		var x:=signum*28.
+-		var tread:=_module(s,"left" if j==0 else "right",READY)
+-		var track:=Rect2(x-5.6,-50.,11.2,102.)
+-		draw_rect(track,HALO)
+-		border(track,tread,1.4)
+-		for i in 10:
+-			block(x-4.,-48.+10.*i,8.,8.,Color(tread,.78))
+-		if tread==enemy:
+-			block(x-7.,-10.,14.,20.,INK)
+-			for k in [-1.,1.]:stroke(Vector2(x-6.,k*7.),Vector2(x+6.,-k*7.),enemy,2.5)
+-		var fan:=Vector2(signum*9.,38.)
+-		var motor:=_module(s,"motor",BONE)
+-		ring(fan,7.4,motor,1.5)
+-		for i in range(-1,2):
+-			var d:=Vector2(i*3.,0.)
+-			stroke(fan+d+Vector2.UP*5.,fan+d+Vector2.DOWN*5.,motor,1.)
+-		stroke(Vector2(signum*17.,23.),Vector2(signum*17.,29.),_module(s,"fuel",READY),3.)
+-	border(Rect2(-13,-45,26,9),_module(s,"gear",BONE),1.65)
+-	for i in range(-2,3):
+-		stroke(Vector2(i*5.,22.),Vector2(i*5.,27.),_module(s,"rack",BONE),2.7)
+-	_local(p,az+turn)
+-	poly(_turret_outline,STEEL)
+-	draw_polyline(_turret_outline,FACE,1.4,true)
+-	ring(pivot,15.,_module(s,"ring",BONE),2.)
+-	var gun:=_module(s,"gun",FACE)
+-	block(-3.,-69.,6.,66.,INK)
+-	border(Rect2(-2.6,-68,5.2,63),gun,1.6)
+-	block(-4.,-70.,8.,3.,gun)
+-	border(Rect2(-5.,-7.,10.,11.),_module(s,"breech",READY),1.9)
+-	poly(PackedVector2Array([Vector2(-5,-77),Vector2(0,-88),Vector2(5,-77)]),AMBER)
+-	_local(Vector2.ZERO)
+-
+-func _dial(s:Dictionary)->void:
+-	var p:=Vector2(114.,height-102.)
+-	_chassis(s,p)
+-	var x:=220.
+-	_hair(Vector2(x-15.,height-163.),Vector2(x-15.,height-40.),Color(BONE,.78),1.)
+-	word(x,height-149.,Ops.VEHICLES[s.type],18,FACE,head,0,true)
+-	_key_tag(Vector2(x+106.,height-156.),"X",BONE)
+-	var speed:="%d"%roundi(s.speed*3.6)
+-	var w:=word(x,height-109.,speed,42,FACE,display,0,true,79.)
+-	word(x+w+8.,height-111.,"км/ч",16,FACE,strong,0,true)
+-	word(x+2.,height-85.,_drive_gear(s.speed),19,AMBER,head,0,true)
+-	var degrees:=roundi(rad_to_deg(wrapf(-float(s.turn),-PI,PI)))
+-	var axis:=Vector2(x+49.,height-91.)
+-	ring(axis,5.,BONE,1.4)
+-	_hair(axis,axis+Vector2.UP.rotated(-s.turn)*10.,BONE,1.7)
+-	word(x+118.,height-85.,("%+d°"%degrees) if degrees else "0°",16,BONE,numeric,2,true)
+-	_hair(Vector2(x,height-78.),Vector2(x+119.,height-78.),Color(BONE,.66),1.)
++		var x:=float(j*2-1)*19.
++		var ink:=_gear_color(s,"left" if j==0 else "right")
++		stroke(p+Vector2(x,-32.).rotated(-az),p+Vector2(x,32.).rotated(-az),ink,6.5)
++	disk(p,13.2,PINE)
++	ring(p,13.2,_gear_color(s,"ring"),1.8)
++	var barrel:=p+Vector2.UP.rotated(-az-s.turn)*54.
++	stroke(p,barrel,INK,6.)
++	stroke(p,barrel,_gear_color(s,"gun"),3.)
++	var x:=p.x+94.
++	var y:=p.y-30.
++	word(x,y,Ops.VEHICLES[s.type],16,BONE,head,0,true)
++	var value:="%d"%roundi(s.speed*3.6)
++	word(x+53.,y+49.,value,43,BONE,display,2,true,67.)
++	word(x+66.,y+49.,"км/ч",16,BONE,strong,0,true)
+ 	station=s
+-	for i in 4:
+-		var mark:=Vector2(x+9.+i*33.,height-64.)
+-		var tint:=_gear_color(s,"crew"+str(i))
+-		if tint==FAULT:tint=enemy
+-		elif tint==CREW_TINT:tint=READY
+-		disk(mark,8.,HALO)
+-		ring(mark,6.7,tint,1.25)
+-		if s.crew[i]<0:stroke(mark+Vector2(-5,5),mark+Vector2(5,-5),tint,2.)
+-		else:disk(mark,4.,tint)
+-		word(mark.x,height-42.,Ops.STATIONS[i],14,tint if s.crew[i]!=i else FACE,head,1,true)
++	for j in 4:_crew_marker(Vector2(x+11.+j*30.,y+78.),j,10.2)
++	cap(x+128.,y+82.,"X",BONE,25.,14)
+ 
+ func _tips(parts:Array,first_key:int)->void:
+ 	# Measure the actual runs, including spaces at a colour boundary.
+@@ -521,7 +387,7 @@
+ 	else:return false
+ 	var x:=mid.x-245.
+ 	var y:=height-149.
+-	block(x,y,490.,41.,Color(BLACK,.71))
++	block(x,y,490.,41.,Color(BLACK,.94))
+ 	block(x,y,4.,41.,tint)
+ 	word(x+17.,y+27.,title,18,tint,head,0,true,142. if seconds>0. else 210.)
+ 	if seconds>0.:
+@@ -533,119 +399,45 @@
+ 	word(dx,y+27.,action,17,BONE,strong,0,true,x+478.-dx)
+ 	return true
+ 
+-func _key_tag(p:Vector2,key:String,c:Color)->void:
+-	var box:=Rect2(p-Vector2(12,9),Vector2(24,18))
+-	draw_rect(box,HALO)
+-	border(box,Color(c,.93),1.25)
+-	word(p.x,p.y+5.,key,15,c,numeric,1)
+-
+-# Both cartridges face right. Long, tapered AP and the banded HE with
+-# a short fuse stay distinct when colour cues or labels are unavailable.
+-func _cartridge(ap:bool,c:Color)->void:
+-	var nose:=_ap_nose if ap else _he_nose
+-	var casing:=Rect2(-29.,-6.5,33. if ap else 26.,13.)
+-	draw_rect(casing,HALO)
+-	border(casing,c,1.7)
+-	block(-32.,-8.5,3.,17.,c)
+-	block(-26.,-4.5,casing.size.x-5.,9.,Color(c,.78))
+-	block(-24.,-3.8,casing.size.x-9.,1.7,c)
+-	poly(nose,Color(INK,.77))
+-	draw_polyline(nose,c,1.9,true)
+-	if ap:
+-		stroke(Vector2(9,-2),Vector2(23,-.3),c,1.8)
+-	else:
+-		block(2.,-7.,3.5,14.,c)
+-		block(7.,-7.,1.5,14.,c)
+-		block(26.,-2.5,4.,5.,c)
+-
+-func _canister(c:Color)->void:
+-	border(Rect2(-23,-7,18,18),c,1.8)
+-	block(-21.,-5.,14.,14.,Color(c,.72))
+-	border(Rect2(-20,-11,12,4),c,1.6)
+-	for puff in [Vector3(1,3,4),Vector3(8,-1,5),Vector3(15,-5,6),Vector3(23,-4,7)]:
+-		var p:=Vector2(puff.x,puff.y)
+-		disk(p,puff.z+1.,HALO)
+-		disk(p,puff.z,Color(c,.86))
+-
+-func _extinguisher(c:Color)->void:
+-	ring(Vector2(3,-2),6.,c,1.8,PI,TAU)
+-	block(-3.,-2.,12.,13.,Color(c,.75))
+-	border(Rect2(-3,-2,12,13),c,1.6)
+-	stroke(Vector2(3,-7),Vector2(3,-12),c,2.4)
+-	stroke(Vector2(3,-12),Vector2(17,-10),c,2.)
+-	stroke(Vector2(3,-12),Vector2(15,-15),c,1.7)
+-	draw_polyline(PackedVector2Array([Vector2(2,-11),Vector2(-5,-11),Vector2(-10,-6),Vector2(-13,5)]),c,1.8,true)
+-	stroke(Vector2(-13,4),Vector2(-15,10),c,4.)
+-	block(-3.,6.,12.,1.8,INK)
+-
+ func _supplies(s:Dictionary)->void:
++	var x:=mid.x-245.
++	var y:=height-98.
+ 	var practice:bool=game.cfg.mission==3
+-	for i in 4:
+-		var x:=mid.x-288.+i*144.
+-		var y:=height-94.
+-		var selected:bool=i==s.ammo
+-		var left:int=s.stock[i] if i<2 else (s.smoke if i==2 else s.bottles)
+-		var empty:=left<=0 and not (i<2 and practice)
+-		var c:=AMBER if selected else FACE
+-		if i>0:_hair(Vector2(x,y+2.),Vector2(x,y+48.),Color(FACE,.61),1.)
+-		if empty and i>=2:
+-			word(x+72.,y+15.,"Дымовые шашки" if i==2 else "Огнетушители",15,SOFT,strong,1,true,137.)
+-		else:
+-			_key_tag(Vector2(x+29.,y+9.),KEYS[i],c)
+-			var label:String=SUPPLIES[i]
+-			if i==2 and game.rig.look_contact.get("kind","")=="smoke":label="Завеса"
+-			if i==3 and s.blaze>0.:label="Баллон"
+-			word(x+51.,y+15.,label,17,c,head,0,true,87.)
+-		var count:="∞" if i<2 and practice else str(left)
+-		if empty:
+-			c=SMOKE
+-			if i>=2:count="Нет"
+-		elif i==2 and s.smoke_wait>0.:
+-			count="%d с"%ceili(s.smoke_wait)
+-		if i==3 and s.blaze>0. and not empty:c=AMBER
+-		_local(Vector2(x+48.,y+38.))
+-		match i:
+-			0,1:_cartridge(i==0,c)
+-			2:_canister(c)
+-			3:_extinguisher(c)
+-		_local(Vector2.ZERO)
+-		word(x+124.,y+45.,count,22 if i<2 else 19,AMBER if empty else FACE,strong,2,true,48.)
+-		if selected:
+-			block(x+14.,y+53.,115.,3.,HALO)
+-			block(x+14.,y+53.,115.*_loaded(s),3.,AMBER)
++	for i in 2:
++		var sx:=x+i*107.
++		var active:bool=i==s.ammo
++		block(sx,y,104.,52.,Color(BLACK,.92 if active else .74))
++		if active:border(Rect2(sx,y,104.,52.),GOLD,1.8)
++		word(sx+9.,y+20.,str(i+1),15,GOLD if active else BONE,numeric,0,true)
++		var c:=BONE if active else Color("dadacf")
++		word(sx+27.,y+21.,"ББ" if i==0 else "ОФ",16,c,head,0,true)
++		word(sx+90.,y+40.,"∞" if practice else str(s.stock[i]),20,c,strong,2,true)
++		var p:=Vector2(sx+31.,y+36.)
++		block(p.x-10.,p.y-3.,19.,6.,c)
++		block(p.x-12.,p.y-5.,2.,10.,c)
++		poly(PackedVector2Array([p+Vector2(9,-3),p+Vector2(15,0),p+Vector2(9,3)]),c)
++		if active and s.loading>.0:block(sx,y+49.,104.*(1.-clampf(s.loading/s.cycle,0.,1.)),3.,GOLD)
++	for i in 2:
++		var sx:=x+227.+i*133.
++		block(sx,y,130.,52.,Color(BLACK,.77))
++		var left:int=s.smoke if i==0 else s.bottles
++		if left<=0:
++			word(sx+65.,y+21.,"Дымовые шашки" if i==0 else "Огнетушители",15,BONE,f,1,true,122.)
++			word(sx+65.,y+43.,"Нет",16,GOLD,strong,1,true)
++			continue
++		var label:="Дым" if i==0 else "Тушить"
++		if i==1 and s.blaze>0.:border(Rect2(sx,y,130.,52.),GOLD,1.8)
++		word(sx+11.,y+23.,"Q" if i==0 else "F",15,GOLD,numeric,0,true)
++		word(sx+34.,y+23.,label,16,BONE,strong,0,true)
++		var count:="× "+str(left)
++		if i==0 and s.smoke_wait>0.:count="%.0f с"%ceilf(s.smoke_wait)
++		word(sx+116.,y+44.,count,15,BONE,numeric,2,true)
+ 	var alert:=_condition(s)
+ 	if not game.cfg.hints:return
+ 	if practice:_tips(RANGE_TIPS,1)
++	elif alert:return
+ 	elif game.rig.free:_tips(LOOK_TIPS,1)
+-	elif not alert:_tips(OPTIC_TIPS if game.rig.scope>0 else DRIVE_TIPS,0)
+-
+-func _water(s:Dictionary,on_map:=false)->void:
+-	# Read seconds accumulated, never advance a second clock in the renderer.
+-	var depth:=float(s.get("depth",0.0))
+-	var flood:=float(s.get("flood",0.0))
+-	if not is_finite(depth):depth=0.
+-	if not is_finite(flood):flood=0.
+-	if (depth<WATER_NOTICE and flood<=0.) or not s.get("live",true):return
+-	var y:=9. if on_map else 95.
+-	var x:=mid.x-226.
+-	var urgent:=flood>0. and bool(s.get("flooded",true))
+-	var recovery:=flood>0. and not urgent
+-	var c:=enemy if urgent else (TRACE if recovery else AMBER)
+-	var left:=clampf(FLOOD_SECONDS-flood,0.,FLOOD_SECONDS)
+-	block(x,y,452.,48.,Color(BLACK,.82))
+-	block(x,y,4.,48.,c)
+-	for j in 2:
+-		var a:=Vector2(x+15.,y+23.+j*7.)
+-		draw_polyline(PackedVector2Array([a,a+Vector2(6,-4),a+Vector2(12,0),a+Vector2(18,-4),a+Vector2(24,0)]),TRACE,2.,true)
+-	word(x+52.,y+20.,"ЗАТОПЛЕНИЕ" if urgent else ("ОТКАЧКА ВОДЫ" if recovery else "ГЛУБОКАЯ ВОДА"),17,c,head,0,true)
+-	word(x+52.,y+40.,"Оставайся на мелководье" if recovery else "Двигайся к берегу",16,FACE,strong,0,true)
+-	if recovery:block(x+4.,y+46.,448.*flood/FLOOD_SECONDS,2.,c)
+-	if depth>0.:
+-		word(x+311.,y+29.,("%.1f м"%depth).replace(".",","),18,TRACE,numeric,2,true,88.)
+-	if urgent:
+-		var seconds:=maxf(.1,ceilf(left*10.-.000001)*.1) if left>0. else 0.
+-		word(x+437.,y+32.,("%.1f с"%seconds).replace(".",","),25,c,numeric,2,true,111.)
+-		block(x+4.,y+46.,448.*left/FLOOD_SECONDS,2.,c)
++	else:_tips(OPTIC_TIPS if game.rig.scope>0 else DRIVE_TIPS,0)
+ 
+ func _field_crew(s:Dictionary)->void:
+ 	var y:=mid.y-236.
+@@ -716,8 +508,8 @@
+ 	var optic:bool=game.rig.scope>0
+ 	if optic:_lens_cover()
+ 	else:draw_texture_rect(vignette,page,false)
+-	wash(Rect2(0.,0.,width,111.),Color(.003,.011,.01,.38),Color(.011,.018,.016,0.),true)
+-	wash(Rect2(0.,height-165.,width,165.),Color(.011,.018,.016,.0),Color(.006,.013,.012,.58),true)
++	wash(Rect2(0.,0.,width,136.),Color(.003,.011,.01,.5),Color(.011,.018,.016,0.),true)
++	wash(Rect2(0.,height-193.,width,193.),Color(.011,.018,.016,.0),Color(.006,.013,.012,.66),true)
+ 	_heading_ticks(game.rig.pan)
+ 	_markers(optic)
+ 	_sight(optic)
+@@ -728,4 +520,3 @@
+ 	if game.field_panel:_field_crew(s)
+ 	_last_strike()
+ 	_driver_message(s)
+-	_water(s)
+--- a/ThunderFord/lab/death_tail.gd
++++ /dev/null
+@@ -1,315 +0,0 @@
+-extends SceneTree
+-## godot --headless --audio-driver Dummy --path . --script res://lab/death_tail.gd
+-## The production controller, simulation and mixer. No saves, artwork or audio files written.
+-const Command=preload("res://command.gd")
+-const M=Command.Mode
+-const BANK:="67f6f7843fb912d83c3c583e6544bb60c016b4b6ec107b5383650c4a68cbe706"
+-const DT:=1./60.
+-const Q:=4096
+-
+-# Only replace presentation setup and model drawing. Drive the real game ticks by hand.
+-class Session extends Command:
+-	func _ready()->void:
+-		set_process(false)
+-		set_physics_process(false)
+-		qa=true
+-		cfg.initialize(true)
+-		land=Land.new()
+-		chart.setup(land)
+-		camera=Camera3D.new()
+-		section=XRay.new()
+-		audio=Sound.new()
+-		effects=Plumes.new()
+-		effects.quality=0
+-		ui=UI.new()
+-		ui.game=self
+-		ui.visible=false
+-		for node in [camera,section,audio,effects,ui]:add_child(node)
+-		rig=Sight.new(camera)
+-		audio.build(false)
+-		audio.set_master(.72)
+-		ready_for_input=true
+-	func _new_squad()->void:pass
+-	func _sync_models(_dt:float,_conceal:=false)->void:pass
+-	func _mount_showcase()->void:
+-		gallery_state=sim.pose_for_display(START,PI-.085,.295,.06)
+-		audio.begin(gallery_state,true)
+-
+-var game:Session
+-var sound:Command.Sound
+-var master:=AudioEffectCapture.new()
+-var cursor:=0
+-var checks:=0
+-var failures:=0
+-var trial:="setup"
+-var rate:=0
+-var duration:=0
+-var reference:=PackedVector2Array()
+-var closed:=false
+-
+-func _initialize()->void:call_deferred("_run")
+-
+-func _check(ok:bool,what:String)->void:
+-	checks+=1
+-	if not ok:
+-		failures+=1
+-		printerr("FAIL ",trial," ",what)
+-
+-func _wait(frames:int,open_bus:=false)->void:
+-	var deadline:=Time.get_ticks_msec()+7000
+-	while master.get_pushed_frames()<cursor+frames or (open_bus and AudioServer.is_bus_mute(1)):
+-		if Time.get_ticks_msec()>deadline:
+-			_check(false,"mixer stalled or bus stayed muted")
+-			quit(1)
+-			return
+-		await process_frame
+-
+-# Every sample up to the command belongs to the previous window. No arbitrary discard.
+-func _edge(action:Callable)->PackedVector2Array:
+-	AudioServer.lock()
+-	var end:=master.get_pushed_frames()
+-	action.call()
+-	var after:=master.get_pushed_frames()
+-	AudioServer.unlock()
+-	var n:=end-cursor
+-	var data:=master.get_buffer(n)
+-	cursor=end
+-	_check(end==after and data.size()==n and n>=Q,"invalid capture boundary")
+-	var peak:=0.
+-	for f in data:
+-		if not f.is_finite():
+-			_check(false,"nonfinite output")
+-			break
+-		peak=maxf(peak,maxf(absf(f.x),absf(f.y)))
+-	_check(peak<=db_to_linear(-1.2)+.00001,"Master ceiling")
+-	return data
+-
+-func _peak(data:PackedVector2Array,start:=0)->float:
+-	var peak:=0.
+-	for i in range(start,data.size()):
+-		peak=maxf(peak,maxf(absf(data[i].x),absf(data[i].y)))
+-	return peak
+-
+-func _silent(data:PackedVector2Array)->void:
+-	_check(_peak(data)==0.,"digital silence required from frame zero")
+-
+-func _begin(model:int,mission:=0)->void:
+-	game.cfg.model=model
+-	game.cfg.mission=mission
+-	game.start(false)
+-	await _wait(2*Q,true)
+-	_check(game.screen==M.SORTIE and game.units[0].live and not sound.fade_down,"live sortie")
+-
+-func _die()->void:
+-	# Let Battle._maintain generate wreck inside step(), before Mission checks the loss.
+-	game.sim.vehicles[0].blaze=DT*.5
+-	game.sim.vehicles[0].arson=2
+-	game._physics_process(DT)
+-	_check(game.screen==M.RESULT and game.stats.result==2 and not game.units[0].live,"real loss")
+-	var wrecks:=0
+-	for event in game.sim.events:
+-		if event.kind=="wreck" and event.id==0:wrecks+=1
+-	_check(wrecks==1 and sound.fade_down,"one wreck and frozen game audio")
+-
+-func _reference()->void:
+-	trial="uninterrupted"
+-	await _begin(0)
+-	_silent(_edge(func():sound.report({"kind":"wreck","id":0},game.units)))
+-	var p:=sound.operator_fx[0]
+-	_check(p.playing and p.stream==sound.bank.eruption and is_equal_approx(p.pitch_scale,.87)
+-		and p.stream.loop_mode==AudioStreamWAV.LOOP_DISABLED,"bank voice")
+-	duration=ceili(p.stream.get_length()*rate/p.pitch_scale)
+-	await _wait(duration+4*Q)
+-	reference=_edge(sound.clear)
+-	_check(_peak(reference)>.3 and _peak(reference,int(.92*duration))>0.,"audible reference and late decay")
+-	print("CONTROL seconds=",p.stream.get_length()," pitch=",p.pitch_scale," expected_frames=",duration,
+-		" peak_db=",linear_to_db(_peak(reference)))
+-
+-func _full(model:int)->void:
+-	trial=Command.Ops.VEHICLES[model]
+-	await _begin(model)
+-	if model==1:
+-		_silent(_edge(func():game._process(.06)))
+-		await _wait(2*Q)
+-		_check(sound.streams.idle.playing and not sound.motors.is_empty(),"engines before loss")
+-	var prior:=_edge(func():
+-		if model==1:
+-			var eye:=game.camera.position
+-			sound.spot("heavy",eye+Vector3.FORWARD*7.)
+-			sound.spot("main",eye+Vector3.FORWARD*353.)
+-			game._process(DT)
+-			_check(sound.one_shots[0].playing and sound.staged.size()==1,"pending 3D and delayed shot")
+-		_die()
+-	)
+-	if model==0:_silent(prior)
+-	else:_check(_peak(prior)>0.,"live engines")
+-	var sent:=sound.emitted
+-	var frozen:=sound.clock
+-	var player:AudioStreamPlayer=sound.operator_fx[0]
+-	_check(player.playing and not player.stream_paused and player.stream==sound.bank.eruption,"live eruption")
+-	_check(sent==model+1 and sound.staged.is_empty() and sound.motors.is_empty(),"no motor or delayed shot")
+-	_check(sound.streams.values().all(func(p):return not p.playing),"all loops stopped")
+-	await _wait(2*Q)
+-	game._refresh()
+-	game._sync_audio()
+-	sound.report({"kind":"fire","id":0},game.units)
+-	sound.spot("heavy",game.camera.position)
+-	for i in 90:game._process(.067)
+-	await _wait(duration+4*Q)
+-	_check(sound.clock==frozen and sound.emitted==sent and sound.staged.is_empty(),"frozen result")
+-	_check(not player.playing and AudioServer.is_bus_mute(1),"natural finish and closed bus")
+-	var out:=_edge(game._refresh)
+-	var last:=out.size()
+-	while last>0 and out[last-1]==Vector2.ZERO:last-=1
+-	var err:=0.
+-	# Existing motors stop with a single native 512-frame release on the busy run.
+-	for i in range(512 if model else 0,mini(out.size(),reference.size())):
+-		var diff:=out[i]-reference[i]
+-		err=maxf(err,maxf(absf(diff.x),absf(diff.y)))
+-	_check(_peak(out.slice(0,512))>0.,"start of blast")
+-	_check(_peak(out)>.3 and last>.98*duration and last<=duration+512,"missing or prolonged decay")
+-	_check(err<.00001,"stock waveform mismatch")
+-	_check(_peak(out,duration+512)==0.,"post-tail noise")
+-	print("TAIL ",trial," peak_db=",linear_to_db(_peak(out))," last_nonzero_end=",last,
+-		" ms=",1000.*last/rate," silent_suffix=",out.size()-last," error=",err)
+-	await _wait(2*Q)
+-	_silent(_edge(sound.clear))
+-
+-func _scheduled()->void:
+-	trial="spatial"
+-	await _begin(0)
+-	var far:=sound.cam_position+Vector3.FORWARD*353. # one second at 342 m/s after the first 11 m
+-	_silent(_edge(func():
+-		sound.report({"kind":"wreck","id":1,"p":sound.cam_position},game.units)
+-		sound.report({"kind":"wreck","id":2,"p":far},game.units)
+-		sound.spot("heavy",far)
+-		game._process(DT)
+-		_check(sound.one_shots[0].playing and sound.staged.size()==2,"pending and scheduled voices")
+-		_die()
+-	))
+-	var frozen:=sound.clock
+-	_check(sound.one_shots[0].playing and sound.staged.size()==1 and sound.staged[0].key=="eruption",
+-		"preserve only existing blasts")
+-	await _wait(2*Q)
+-	_check(sound.emitted==2,"delayed blast too early")
+-	game._sync_audio()
+-	await _wait(rate+4*Q)
+-	var distant:=sound.one_shots[1]
+-	_check(distant.playing and distant.stream==sound.bank.eruption and is_equal_approx(distant.pitch_scale,.89),
+-		"3D arrival at bank pitch")
+-	await _wait(duration+2*Q)
+-	game._sync_audio()
+-	_check(not sound.operator_fx[0].playing and distant.playing,"distant blast outlives local voice")
+-	var end:=ceili((1.+sound.bank.eruption.get_length()/.89)*rate)
+-	await _wait(end+5*Q)
+-	_check(sound.clock==frozen and sound.emitted==3 and sound.staged.is_empty(),"exactly three explosions")
+-	_check(not distant.playing and AudioServer.is_bus_mute(1),"spatial finish")
+-	var out:=_edge(sound.clear)
+-	_check(_peak(out,duration+Q)>0. and _peak(out,out.size()-Q)==0.,"spatial decay then silence")
+-	print("SPATIAL post_local_peak_db=",linear_to_db(_peak(out,duration+Q)))
+-
+-func _victory()->void:
+-	trial="victory"
+-	await _begin(0,1)
+-	_silent(_edge(func():
+-		game.sim.remaining=DT*.5
+-		game.sim.vehicles[1].bottles=0 # no AI extinguisher available
+-		game.sim.vehicles[1].blaze=DT*.5
+-		game._physics_process(DT)
+-	))
+-	_check(game.screen==M.RESULT and game.stats.result==1 and game.units[0].live and not game.units[1].live,
+-		"victory with another vehicle destroyed")
+-	await _wait(3*Q)
+-	_silent(_edge(sound.clear))
+-
+-func _before_mix()->void:
+-	trial="focus before first mix"
+-	await _begin(1)
+-	_silent(_edge(func():
+-		sound.inside("seat")
+-		_die()
+-		_check(sound.operator_fx[1].playing and not sound.operator_fx[0].playing,"keep the actual wreck slot")
+-		game._notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+-		game._notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+-	))
+-	await _wait(3*Q)
+-	_silent(_edge(sound.clear))
+-	trial="already muted"
+-	await _begin(1)
+-	_silent(_edge(func():
+-		sound.set_master(0.)
+-		_die()
+-		sound.set_master(.72)
+-		game._sync_audio()
+-	))
+-	await _wait(3*Q)
+-	_silent(_edge(sound.clear))
+-
+-func _close()->void:
+-	await sound.shutdown()
+-	closed=true
+-
+-func _interrupt(kind:String)->void:
+-	trial=kind
+-	await _begin(0)
+-	_silent(_edge(func():
+-		sound.spot("eruption",sound.cam_position+Vector3.FORWARD*182.)
+-		_die()
+-	))
+-	await _wait(2*Q)
+-	var live:=_edge(func():
+-		match kind:
+-			"focus":game._notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+-			"page":game.act("help")
+-			"zero":sound.set_master(0.)
+-			"retry":game.act("retry")
+-			"yard":game.act("home")
+-			"shutdown":_close()
+-	)
+-	_check(_peak(live)>.3,"interrupted an audible blast")
+-	_check(not sound.operator_fx[0].playing and sound.staged.is_empty(),"cancelled current and scheduled blasts")
+-	if kind=="page":_check(game.screen==M.KEYS,"opened help")
+-	if kind=="focus":_check(not game.focused,"lost focus")
+-	if kind=="zero":_check(sound.volume==0.,"zero volume")
+-	await _wait(2*Q)
+-	var quiet:=_edge(func():
+-		match kind:
+-			"focus":game._notification(Node.NOTIFICATION_APPLICATION_FOCUS_IN)
+-			"page":game.act("back")
+-			"zero":sound.set_master(.72)
+-		if kind!="shutdown":game._sync_audio()
+-	)
+-	_silent(quiet)
+-	var expected:int={"retry":M.SORTIE,"yard":M.YARD}.get(kind,M.RESULT)
+-	_check(game.screen==expected and game.focused and sound.volume>0.,"destination")
+-	await _wait(5*Q)
+-	var later:=_edge(sound.clear)
+-	_silent(later)
+-	if kind=="shutdown":_check(closed and AudioServer.bus_count==1,"shutdown completed")
+-	print("INTERRUPT ",kind," frames=",quiet.size()+later.size()," peak=",maxf(_peak(quiet),_peak(later)))
+-
+-func _run()->void:
+-	if DisplayServer.get_name()!="headless" or AudioServer.get_driver_name()!="Dummy" or AudioServer.bus_count!=1 or AudioServer.get_bus_effect_count(0)!=0 or FileAccess.get_sha256(Command.Sound.SOURCE)!=BANK:
+-		printerr("Use headless, Dummy, a clean Master and the supplied field.bin")
+-		quit(2)
+-		return
+-	game=Session.new()
+-	root.add_child(game)
+-	sound=game.audio
+-	rate=roundi(AudioServer.get_mix_rate())
+-	master.buffer_length=8.
+-	AudioServer.add_bus_effect(0,master)
+-	_check(game.cfg.in_memory and not sound.muted and sound.bank.size()==24,"live bank, private profile")
+-	await _reference()
+-	for model in 2:await _full(model)
+-	await _scheduled()
+-	await _victory()
+-	await _before_mix()
+-	for kind in ["focus","page","zero","retry","yard","shutdown"]:await _interrupt(kind)
+-	game.free()
+-	await _wait(2*Q)
+-	_silent(_edge(func():AudioServer.remove_bus_effect(0,0)))
+-	_check(AudioServer.bus_count==1 and AudioServer.get_bus_effect_count(0)==0,"bus cleanup")
+-	_check(master.get_discarded_frames()==0 and cursor==master.get_pushed_frames(),"capture loss")
+-	print("DEATH ",checks-failures,"/",checks," frames=",cursor," Hz=",rate," dropped=",master.get_discarded_frames()," failures=",failures)
+-	quit(1 if failures else 0)
+--- a/ThunderFord/lab/diagnosis.gd
++++ /dev/null
+@@ -1,97 +0,0 @@
+-extends SceneTree
+-const Land=preload("res://valley/land.gd")
+-const Fight=preload("res://forces/battle.gd")
+-const Sight=preload("res://director/observer.gd")
+-const Body=preload("res://forces/vehicle.gd")
+-const S=preload("res://valley/scenery.gd")
+-const DT=1.0/60.0
+-func _initialize()->void:
+-	call_deferred("run")
+-func run()->void:
+-	var world=Land.new()
+-	var camera=Camera3D.new()
+-	root.add_child(camera)
+-	for model in 2:
+-		var b=Fight.new(world,3,model)
+-		var me=b.vehicles[0]
+-		var r=Sight.new(camera)
+-		r.shake_amount=0.
+-		r.reset(me.snapshot())
+-		var state=me.snapshot()
+-		var worst:=0.
+-		var lift:=0.
+-		var affected:=0
+-		var count:=0
+-		for arm in [6.45,10.58,14.8]:
+-			r.arm=arm;r.reset(state)
+-			for tilt in [-.54,-.16,-.037,.18]:
+-				r.tilt=tilt
+-				for j in 24:
+-					r.pan=-PI+TAU*j/24.
+-					r._camera_pose(DT,state,world)
+-					b.clouds=[{"p":r.ray_origin,"r":11.9,"id":0,"life":15.}]
+-					r.sight_cooldown=0
+-					r.advance(DT,state,world,b)
+-					var e=absf(angle_difference(r.pan,r.target_angles.x))
+-					if e>PI*.5:affected+=1
+-					worst=maxf(worst,e)
+-					lift=maxf(lift,r.target_angles.y)
+-					count+=1
+-		print("CLOUD model=",model," flipped=",affected,"/",count," maxYawDeg=",rad_to_deg(worst)," maxPitchDeg=",rad_to_deg(lift))
+-		b.clouds=[]
+-		r.reset(state)
+-		r.shake_amount=.65
+-		r.tilt=-.037
+-		r.pan=0.
+-		r.arm=10.58
+-		me.p=Vector2(-2.,344.)
+-		me.yaw=0.
+-		me.ground(world,true)
+-		me.articulate()
+-		var prev:=0.
+-		var prev_prev:=0.
+-		var z:=0.
+-		var last:=0.
+-		var max_jerk:=0.
+-		var max_step:=0.
+-		var pitch_rms:=0.
+-		var offset_rms:=0.
+-		for j in 510:
+-			var snap=me.snapshot()
+-			r._camera_pose(DT,snap,world)
+-			me.drive(world,DT,{"throttle":1.})
+-			var el:float=-camera.global_transform.basis.z.y
+-			var y:float=camera.global_position.y
+-			if j>=150:
+-				pitch_rms+=pow(el-sin(r.tilt),2.)
+-				max_step=maxf(max_step,absf(el-last))
+-				max_jerk=maxf(max_jerk,absf(y-2.*prev+prev_prev))
+-				offset_rms+=pow(y-2.*prev+prev_prev,2.)
+-			prev_prev=prev;prev=y;last=el
+-		print("CAM model=",model," drive=",me.p," pitch_rms_mrad=",1000.*sqrt(pitch_rms/360.)," max_step_mrad=",1000.*max_step," vertical_rms_mm=",1000.*sqrt(offset_rms/360.)," max_jump_mm=",1000.*max_jerk)
+-		for kind in [S.FENCE,S.WALL,S.LOGS]:
+-			for q in world.props:
+-				if q.kind!=kind:continue
+-				var origin:Vector2=q.p+q.v*(q.size.y+4.4)
+-				if not world.is_free(origin,3.24):continue
+-				var v=Body.new(0,model,0,origin,atan2(q.v.x,q.v.y),"range_player",0)
+-				v.speed=10.
+-				v.ground(world,true)
+-				var largest:=0.
+-				for i in 42:
+-					var before=v.speed
+-					v.drive(world,DT,{"throttle":1.})
+-					largest=maxf(largest,before-v.speed)
+-				print("CONTACT ",model," kind=",kind," id=",q.id," down=",q.down," loss=",largest," travel=",origin.distance_to(v.p))
+-				world.reset()
+-				break
+-		var v=Body.new(0,model,0,Vector2(40,38),0.,"range_player",0)
+-		v.ground(world,true)
+-		var deep:=0.
+-		for i in 480:
+-			v.drive(world,DT,{"throttle":1.})
+-			deep=maxf(deep,-world.height(v.p))
+-		print("RIVER ",model," depth=",deep," p=",v.p," speed=",v.speed)
+-		world.reset()
+-	camera.queue_free()
+-	quit()
+--- a/ThunderFord/lab/feedback.gd
++++ /dev/null
+@@ -1,181 +0,0 @@
+-extends SceneTree
+-const Land=preload("res://valley/land.gd")
+-const Fight=preload("res://forces/battle.gd")
+-const Flight=preload("res://forces/trajectory.gd")
+-const Sight=preload("res://director/observer.gd")
+-const Body=preload("res://forces/vehicle.gd")
+-const S=preload("res://valley/scenery.gd")
+-const Stage=preload("res://valley/stage.gd")
+-const DT=1.0/60.0
+-var fails:=0
+-var count:=0
+-var world:Land
+-var camera:Camera3D
+-
+-func check(v:bool,label:String)->void:
+-	count+=1
+-	if not v:
+-		fails+=1
+-		if fails<12:printerr("FAIL ",label)
+-
+-func _initialize()->void:
+-	call_deferred("run")
+-
+-func drive(model:int)->void:
+-	var b:=Fight.new(world,3,model)
+-	var me:Body=b.vehicles[0]
+-	me.p=Vector2(40.,38.)
+-	me.yaw=0.
+-	me.ground(world,true)
+-	me.articulate()
+-	var enter:=-1.
+-	for j in 800:
+-		b.step(DT,{"throttle":1.})
+-		if me.flooded:
+-			enter=b.clock
+-			break
+-	print("River entry ",model," ",me.depth,"m ",enter,"s at ",me.p)
+-	check(enter>0. and me.live,"traverse bank")
+-	for j in 40:b.step(DT,{"throttle":1.})
+-	check(me.flooded and me.flood>.6,"risk in deep water")
+-	var clear_water:=-1.
+-	for j in 780:
+-		b.step(DT,{"throttle":-1.})
+-		if not me.flooded and clear_water<0.:clear_water=b.clock-enter
+-		if not me.flooded and me.flood==0.:break
+-	check(clear_water>0. and clear_water<9.5,"reach shallows before flooding")
+-	check(me.live and not me.flooded and me.flood==0.,"reverse to safety")
+-	print("Recovered ",me.live," ",me.p," ",me.flood)
+-	world.reset()
+-	b=Fight.new(world,3,model)
+-	me=b.vehicles[0]
+-	me.p=Vector2(40.,5.)
+-	me.yaw=0.
+-	me.ground(world,true)
+-	me.articulate()
+-	var sank:=0
+-	var blasts:=0
+-	for j in 615:
+-		b.step(DT,{"brake":true})
+-		for ev in b.events:
+-			if ev.get("id",-1)==0:
+-				if ev.kind=="sink":sank+=1
+-				if ev.kind=="wreck":blasts+=1
+-		if j==592:check(me.live and me.flooded,"ten seconds grace")
+-	check(not me.live and sank==1 and blasts==0,"single sink, no explosion")
+-	print("Sunk ",sank,"/blast ",blasts," water ",me.depth," ",me.flood)
+-	world.reset()
+-	b=Fight.new(world,3,model)
+-	me=b.vehicles[0]
+-	var r:=Sight.new(camera)
+-	r.reset(me.snapshot())
+-	var state:=me.snapshot()
+-	for arm:float in [6.45,10.58,14.8]:
+-		r.arm=arm
+-		r.reset(state)
+-		for tilt:float in [-.54,-.16,-.037,.18]:
+-			r.tilt=tilt
+-			for j in 24:
+-				r.pan=-PI+TAU*j/24.
+-				r._camera_pose(DT,state,world)
+-				b.clouds=[{"p":r.ray_origin,"r":11.9,"id":0,"life":15.}]
+-				r.sight_cooldown=0
+-				r.advance(DT,state,world,b)
+-				check(absf(angle_difference(r.pan,r.target_angles.x))<.02,"smoke changed bearing")
+-	var muzzle:Vector3=me.muzzle
+-	var aim:Vector3=-me.gun.basis.z
+-	b.clouds=[{"p":muzzle+aim*6.,"r":9.,"id":0,"life":15.}]
+-	check(Flight.first(b,muzzle,muzzle+aim*18.,0,0,true).get("kind","")=="smoke","smoke occludes optics")
+-	Flight.launch(b,me)
+-	check(b.shells.size()==1,"fire inside smoke")
+-	for step_i in 6:Flight.advance(b,DT)
+-	check(not b.shells.is_empty() and b.shells[0].p.distance_to(muzzle)>16.,"shell escapes smoke")
+-	world.reset()
+-	for k in [S.FENCE,S.WALL,S.LOGS]:
+-		var hit:=false
+-		for q in world.props:
+-			if k!=q.kind:continue
+-			var origin:Vector2=q.p+q.v*(q.size.y+4.4)
+-			if not world.is_free(origin,3.24):continue
+-			var v:=Body.new(0,model,0,origin,atan2(q.v.x,q.v.y),"range_player",0)
+-			v.speed=10.
+-			v.ground(world,true)
+-			var loss:=0.
+-			for j in 42:
+-				var before:=v.speed
+-				v.drive(world,DT,{"throttle":1.})
+-				loss=maxf(loss,before-v.speed)
+-			check(q.down and loss>.15 and loss<5.6 and origin.distance_to(v.p)>4.,"speed loss through object")
+-			check(world.changes.filter(func(e):return e.op=="break" and e.id==q.id).size()==1,"only one impact")
+-			hit=true
+-			world.reset()
+-			check(not q.down and q.fatigue==0.,"impact reset")
+-			break
+-		check(hit,"collision fixture")
+-
+-func structural()->void:
+-	var stage:=Stage.new()
+-	root.add_child(stage)
+-	stage.setup(world,1)
+-	for kind in [S.SHED,S.HOUSE,S.BARN]:
+-		var targets:=world.props.filter(func(v):return v.kind==kind)
+-		if targets.is_empty():
+-			check(false,"missing building kind "+str(kind))
+-			continue
+-		var q:S=targets[0]
+-		var p:=Vector3(q.p.x,q.y,q.p.y)
+-		var normal:=Vector3(q.v.x,0,q.v.y)
+-		var eye:=p+normal*(q.size.y+9.)+Vector3.UP*3.
+-		stage.tick(.01,eye,[])
+-		var hit:={"id":q.id,"p":p+normal*q.size.y+Vector3.UP,"n":normal,"kind":"stone" if kind==S.HOUSE else "wood"}
+-		world.impact(hit,3.,-normal)
+-		if kind!=S.SHED:check(not q.down,"masonry withstands first shot")
+-		for i in 4:
+-			if not q.down:world.impact(hit,3.,-normal)
+-		check(q.down,"structure destroyed")
+-		stage.tick(.01,eye,[])
+-		var ruins=stage._collapse.ruins
+-		check(ruins._sites.size()==1 and ruins._active.size()>30,"individual wall and roof pieces")
+-		check(stage._dressing._stamps[q.id].batch_id<0,"whole building no longer drawn")
+-		var snapshot:=[]
+-		var batch:MultiMesh=ruins._sites[0].multimesh
+-		var sections:Array=ruins._active.duplicate()
+-		for part in sections:snapshot.append(part.pose)
+-		# Inspect the initial failure front before the whole roof is airborne.
+-		for j in 15:stage.tick(DT,eye,[])
+-		var moving:=0
+-		for i in batch.instance_count:
+-			var a:Transform3D=sections[i].pose
+-			if a.origin.distance_to(snapshot[i].origin)>.05:moving+=1
+-			check(absf(a.basis.determinant()-snapshot[i].basis.determinant())<.005,"volume changed")
+-		print("Rubble ",kind," moving=",moving," / ",snapshot.size())
+-		check(moving>=3 and moving<batch.instance_count,"directional stagger")
+-		for j in 195:stage.tick(DT,eye,[])
+-		check(ruins._active.is_empty() and ruins._sites.size()==1,"settled")
+-		world.reset()
+-		stage.clear_changes()
+-		check(ruins._sites.is_empty() and stage._dressing._stamps[q.id].batch_id>=0,"structure restored")
+-	var scenery=stage._dressing
+-	for frame in 221:
+-		scenery.refresh(Vector3(frame*.34,12.,20.),Vector3(sin(frame*.014),0.,cos(frame*.014)),.88)
+-		if frame%18!=0:continue
+-		var used:=0
+-		for b in scenery._batches:
+-			if b.capacity<=0:continue
+-			for j in b.writes:
+-				var s=scenery._stamps[b.indices[j]]
+-				check(s.slot==j and scenery._batches[s.batch_id]==b,"instance back-reference")
+-			used+=b.writes
+-			check(b.mesh.visible_instance_count==b.writes,"dense upload")
+-		check(used==scenery.visible_stamps,"count drift")
+-	stage.queue_free()
+-
+-func run()->void:
+-	world=Land.new()
+-	camera=Camera3D.new()
+-	root.add_child(camera)
+-	for model in 2:drive(model)
+-	structural()
+-	camera.queue_free()
+-	print("FEEDBACK ",count-fails,"/",count," issues=",fails)
+-	quit(0 if fails==0 else 1)
+--- a/ThunderFord/lab/field_images.gd
++++ /dev/null
+@@ -1,78 +0,0 @@
+-extends "res://lab/pictures.gd"
+-const S=preload("res://valley/scenery.gd")
+-func frame(label:String)->void:
+-	for j in 2:
+-		await process_frame
+-		await RenderingServer.frame_post_draw
+-	var img:=root.get_texture().get_image()
+-	if img.save_png(folder.path_join(label+".png"))!=OK:fails+=1
+-	pictures+=1
+-	print("SHOT ",label," ",img.get_size())
+-
+-func scene_at(q:S,side:float)->void:
+-	var center:=Vector3(q.p.x,q.y,q.p.y)
+-	var axis:=Vector3(q.v.x,0,q.v.y)*side
+-	var across:=Vector3(q.u.x,0,q.u.y)
+-	var eye:=center+axis*(q.size.y+9.)+across*6.2+Vector3.UP*4.3
+-	app.ui.visible=false
+-	app.camera.fov=43.
+-	app.camera.look_at_from_position(eye,center+Vector3.UP*1.37)
+-	app.stage.tick(1./60.,eye,[])
+-	await frame("standing")
+-	app.land.impact({"id":q.id,"p":center+axis*q.size.y+Vector3.UP,"kind":"wood","n":axis},3.,-axis)
+-	for j in 144:
+-		app.stage.tick(1./60.,eye,[])
+-		app.effects.tick(1./60.,app.camera,[],[],[],app.land,false)
+-		if j==26:await frame("splitting")
+-		if j==48:await frame("falling")
+-	await frame("ruin")
+-
+-func run()->void:
+-	app=GAME.instantiate()
+-	root.add_child(app)
+-	app.set_process(false)
+-	app.set_physics_process(false)
+-	app.set_process_input(false)
+-	Engine.max_fps=0
+-	app.choose_task(3)
+-	await turn(3)
+-	await snap("yard")
+-	app.start()
+-	drive(36,{})
+-	await snap("chase")
+-	app._scope()
+-	drive(3,{})
+-	await snap("scope")
+-	app._scope()
+-	var me=app.sim.vehicles[0]
+-	me.p=Vector2(40.,38.)
+-	me.yaw=0.
+-	me.speed=0.
+-	me.ground(app.land,true)
+-	me.articulate()
+-	app.units=app.sim.sample()
+-	app.rig.reset(app.units[0])
+-	drive(181,{"throttle":1.},2)
+-	await snap("ford")
+-	drive(122,{"throttle":1.},2)
+-	await snap("deep")
+-	drive(171,{"throttle":-1.},2)
+-	drive(226,{"throttle":-1.},2)
+-	await snap("recovery")
+-	app.sim.clouds=[{"p":me.pose.origin+Vector3.UP*2.,"r":12.,"id":0,"life":12.}]
+-	drive(5,{})
+-	await snap("veil")
+-	app.sim.clouds.clear()
+-	app.effects.visible=false
+-	for q in app.land.props:
+-		if q.kind==S.SHED and not q.down:
+-			var test:Vector2=q.p+q.v*(q.size.y+9.)+q.u*6.2
+-			if not app.land.is_free(test,3.) or q.id==44:continue
+-			app.effects.visible=true
+-			print("SHED id ",q.id," ",q.p)
+-			await scene_at(q,1.)
+-			break
+-	print("QA_RENDER_COMPLETE ",pictures," errors=",fails)
+-	app.queue_free()
+-	await process_frame
+-	quit(0 if fails==0 and pictures>=10 else 1)
+--- a/ThunderFord/lab/hud_feedback.gd
++++ /dev/null
+@@ -1,148 +0,0 @@
+-extends "res://lab/first_run.gd"
+-## godot --headless --path . --script res://lab/hud_feedback.gd
+-## Uses the real visor, input, atlas and terrain without the 3D or sound banks.
+-const VIEWS:=[Vector2(1024,576),Vector2(1280,720),Vector2(1440,810),Vector2(1600,900),Vector2(1920,1080)]
+-var shots:=false
+-
+-func _page(label:String)->void:
+-	var before:int=app.units[0].hash()
+-	await draw(M.SORTIE,label)
+-	test(app.units[0].hash()==before,label+" changed player snapshot")
+-	test(ui.mini_box()==Rect2(ui.width-246.,ui.height-242.,206.,206.),"minimap footprint")
+-	for item in ui.debug_shapes:
+-		var r:Rect2=item.rect
+-		test(ui.page.grow(1.).encloses(r),label+" cropped "+item.msg)
+-		if not app.planning:
+-			test(not r.intersects(Rect2(ui.mid-Vector2(24,18),Vector2(48,36))),label+" text over sight")
+-		if item.msg in ["ЗАТОПЛЕНИЕ","ГЛУБОКАЯ ВОДА","Двигайся к берегу"]:
+-			test(r.end.y<(ui.chart_box().position.y-6. if app.planning else ui.mid.y-174.),"water clearance")
+-	if shots and label in ["chase","loading","smoke","danger","map","crew","reverse","practice"]:
+-		await RenderingServer.frame_post_draw
+-		var frame:=root.get_texture().get_image()
+-		test(frame!=null and frame.get_size()==root.size,"readback")
+-		if frame: test(frame.save_png("user://%d-%s.png"%[root.size.x,label])==OK,"PNG")
+-
+-func _exercise(view:Vector2,model:int)->void:
+-	await size_at(view)
+-	app.cfg.mission=0
+-	app.cfg.model=model
+-	app.cfg.hints=true
+-	app.cfg.colourblind=model==1
+-	app.cfg.show_fps=false
+-	app.start(false)
+-	var s:Dictionary=app.units[0]
+-	var rig:Command.Sight=app.rig
+-	rig.shake_amount=0.
+-	rig.advance(0.,s,app.land,app.sim)
+-	await _page("chase")
+-	for name in ["ПЕРЕПРАВА","ББ","ОФ","Q","F","N","X",Ops.VEHICLES[model]]:
+-		test(_shown(name),"missing "+name)
+-	test(not _shown("ЗАТОПЛЕНИЕ") and not _shown("ГЛУБОКАЯ ВОДА"),"missing water fields")
+-	test("Карта без паузы" in _line(ui.height-42.,ui.height),"map reminder")
+-	test(ui._drive_gear(-2.)=="R" and ui._drive_gear(0.)=="N","neutral and reverse")
+-	test(ui._drive_gear(1.)=="1" and ui._drive_gear(12.)=="5","speed bands")
+-	var bore:Vector2=ui._bore(s)
+-	test(bore.is_finite() and bore.distance_to(ui.to_screen(rig.reticle_position))<.01,"actual bore")
+-	var skew:=s.duplicate(true)
+-	skew.direction=skew.direction.rotated(Vector3.UP,.04)
+-	test(ui._bore(skew).distance_to(bore)>12.,"bore independent of view and predicted impact")
+-	skew.direction=-s.direction
+-	test(not ui._bore(skew).is_finite(),"bore behind camera")
+-	s.loading=.42*s.cycle
+-	s.ready=false
+-	s.speed=5.75
+-	s.depth=.4
+-	s.flood=0.
+-	s.smoke_wait=4.1
+-	await _page("loading")
+-	test(is_equal_approx(ui._loaded(s),.58) and _shown("5 с"),"reload arc and smoke cooldown")
+-	test(not _shown("Двигайся к берегу"),"shallow water")
+-	s.loading=0.
+-	s.ready=true
+-	s.speed=-2.
+-	s.ammo=1
+-	s.turn=deg_to_rad(32.)
+-	s.depth=1.8
+-	await _page("reverse")
+-	test(_shown("R") and _shown("-32°") and _shown("ГЛУБОКАЯ ВОДА"),"turn, gear, caution")
+-	test(not _shown("ЗАТОПЛЕНИЕ") and not _shown("10,0 с"),"depth cannot start a clock")
+-	s.turn=0.
+-	key(KEY_SHIFT)
+-	key(KEY_PAGEUP)
+-	test(rig.scope==1 and not rig.range_auto,"manual sight")
+-	app.sim.clouds.append({"p":rig.ray_origin+rig.gaze*9.,"r":4.,"life":8.})
+-	rig.sight_cooldown=0.
+-	rig.advance(0.,s,app.land,app.sim)
+-	test(rig.look_contact.get("kind")=="smoke","real smoke contact")
+-	s.depth=0.
+-	await _page("smoke")
+-	test(_shown("Завеса") and _shown("Дым") and _shown("%d м"%roundi(rig.zero)),"smoke and manual range")
+-	test(_bounds("Дым").get_center().distance_to(ui.mid)<120.,"smoke replaces range in sight")
+-	key(KEY_H)
+-	key(KEY_V)
+-	rig.change_scope(2,s)
+-	rig.advance(0.,s,app.land,app.sim)
+-	s.depth=2.65
+-	s.flooded=true
+-	s.faults={"motor":3.,"right":4.,"ring":1.}
+-	s.blaze=4.
+-	s.crew[2]=-1
+-	s.ready=false
+-	s.loading=s.cycle*.5
+-	app.cfg.show_fps=true
+-	for sample in [[.01,"10,0 с"],[2.75,"7,3 с"],[9.99,"0,1 с"],[10.,"0,0 с"],[11.,"0,0 с"]]:
+-		s.flood=sample[0]
+-		await _page("danger" if sample[0]==2.75 else "water")
+-		test(_shown(sample[1]) and _shown("Двигайся к берегу") and _shown("ЗАТОПЛЕНИЕ"),"time left "+sample[1])
+-		test(_shown("ПОЖАР") and _shown("АВТО") and not app.cfg.hints,"independent alerts")
+-	s.flood=8.4
+-	key(KEY_M)
+-	await _page("map")
+-	test(app.planning and _shown("1,6 с") and button("fold").x>0.,"water with live map")
+-	key(KEY_M)
+-	key(KEY_X)
+-	await _page("crew")
+-	test(app.field_panel and _shown("Двигатель") and _shown("1,6 с"),"crew panel and flood coexist")
+-	key(KEY_X)
+-	key(KEY_SHIFT)
+-	s.flooded=false
+-	s.depth=.31
+-	await _page("drain")
+-	test(_shown("ОТКАЧКА ВОДЫ") and not _shown("ЗАТОПЛЕНИЕ") and not _shown("1,6 с"),"recovery cancels countdown")
+-	s.depth=0.
+-	s.flood=0.
+-	s.blaze=0.
+-	s.bottles=0
+-	s.smoke=0
+-	key(KEY_C)
+-	await _page("free")
+-	test(_shown("СВОБОДНЫЙ ОБЗОР") and not _shown("ЗАТОПЛЕНИЕ"),"water clears on exit")
+-	test(not _shown("Q") and not _shown("F"),"empty consumables")
+-	key(KEY_C,false)
+-	app.sim.clouds.clear()
+-	app.cfg.hints=true
+-	for mission in [1,2,3]:
+-		app.cfg.mission=mission
+-		app.start(false)
+-		await _page("practice" if mission==3 else "objective")
+-		test(_shown(Ops.MODES[mission].to_upper()),"mission heading")
+-		if mission==3:test(_shown("∞"),"practice ammunition")
+-
+-func run()->void:
+-	shots="--shots" in OS.get_cmdline_user_args() and DisplayServer.get_name()!="headless"
+-	_set_up()
+-	app.land=Command.Land.new()
+-	app.chart.setup(app.land)
+-	_launch()
+-	test(app.chart.map!=null,"supplied atlas")
+-	for i in VIEWS.size():
+-		await _exercise(VIEWS[i],i%2)
+-		print("HUD FEEDBACK ",VIEWS[i]," pages=",pages," failures=",failures)
+-	for problem in issues.keys().slice(0,12):prints(problem,issues[problem])
+-	test(issues.is_empty(),"bounds and label intersections")
+-	print("HUD FEEDBACK ",checks-failures,"/",checks," issues=",issues.size()," shots=",shots)
+-	ui.queue_free()
+-	app.camera.queue_free()
+-	app.free()
+-	await process_frame
+-	quit(int(failures>0))
+--- a/ThunderFord/lab/steady.gd
++++ /dev/null
+@@ -1,60 +0,0 @@
+-extends SceneTree
+-const GAME=preload("res://deployment.tscn")
+-var app
+-func _initialize()->void:
+-	if DisplayServer.get_name()=="headless" or not "--qa" in OS.get_cmdline_user_args():
+-		quit(1)
+-		return
+-	call_deferred("run")
+-
+-func pct(a:Array,f:float)->float:
+-	return a[clampi(roundi((a.size()-1)*f),0,a.size()-1)]
+-
+-func phase(label:String,ticks:int,steering:float)->void:
+-	var wall:=[]
+-	var cpu:=[]
+-	var previous:=Time.get_ticks_usec()
+-	var base:=previous
+-	var slow:=0
+-	for i in range(-45,ticks):
+-		var before:=Time.get_ticks_usec()
+-		app.scripted={"throttle":1.,"steer":steering*sin(i*.038)}
+-		for j in 2:app._physics_process(1./60.)
+-		app._process(1./30.)
+-		var done:=Time.get_ticks_usec()
+-		await process_frame
+-		await RenderingServer.frame_post_draw
+-		var instant:=Time.get_ticks_usec()
+-		if i>=0:
+-			wall.append((instant-previous)*.001)
+-			if instant-previous>33333:slow+=1
+-			cpu.append((done-before)*.001)
+-		else:base=instant
+-		previous=instant
+-	wall.sort()
+-	cpu.sort()
+-	var speed:=float(ticks)*1000000./float(previous-base)
+-	print("DRIVE ",label," q",app.cfg.quality," msaa ",root.msaa_3d," frames ",ticks," fps %.2f p50 %.2f p90 %.2f p95 %.2f p99 %.2f >33ms %d CPU p50 %.2f p95 %.2f p99 %.2f pos "%[speed,pct(wall,.5),pct(wall,.9),pct(wall,.95),pct(wall,.99),slow,pct(cpu,.5),pct(cpu,.95),pct(cpu,.99)],app.units[0].p)
+-
+-func run()->void:
+-	app=GAME.instantiate()
+-	root.add_child(app)
+-	app.set_process(false)
+-	app.set_physics_process(false)
+-	app.set_process_input(false)
+-	Engine.max_fps=0
+-	app.choose_task(3)
+-	app.start()
+-	var me=app.sim.vehicles[0]
+-	me.p=Vector2(-2.,350.)
+-	me.yaw=0.
+-	me.ground(app.land,true)
+-	me.articulate()
+-	app.units=app.sim.sample()
+-	app.rig.reset(app.units[0])
+-	await phase("straight",310,.0)
+-	await phase("bend",260,.24)
+-	print("QA_RENDER_COMPLETE")
+-	app.queue_free()
+-	await process_frame
+-	quit(0)
+--- a/ThunderFord/lab/wake_check.gd
++++ /dev/null
+@@ -1,262 +0,0 @@
+-extends SceneTree
+-## godot --headless --path . --script res://lab/wake_check.gd
+-## Uses the supplied river survey. The optional atlas is never written or replaced.
+-const FX = preload("res://vfx/atmosphere.gd")
+-const Prints = preload("res://valley/prints.gd")
+-const Workshop = preload("res://valley/workshop.gd")
+-const Land = preload("res://valley/land.gd")
+-const Vehicle = preload("res://forces/vehicle.gd")
+-const STEP := 1./60.
+-const WAKE := FX.Source.WAKE
+-const DUST := FX.Source.DUST
+-
+-class Film:
+-	# The thin strip between the water plane and Land.wet's threshold.
+-	func height(_at:Vector2)->float:return -.01
+-	func wet(_at:Vector2)->bool:return false
+-
+-class Meter extends FX:
+-	var area:=0.
+-	var valid:=true
+-	func _card(idx:int,p:Vector3,xx:Vector3,yy:Vector3,shade:Color)->void:
+-		var before:=counts[idx]
+-		super(idx,p,xx,yy,shade)
+-		if counts[idx]==before:return
+-		valid=valid and p.is_finite() and absf(xx.cross(yy).dot(forward))>1e-8
+-		area+=xx.cross(yy).length()*shade.a
+-
+-var land := Land.new()
+-var fx := Meter.new()
+-var marks := Prints.new()
+-var cam := Camera3D.new()
+-var checks := 0
+-var failures := 0
+-
+-func _initialize()->void:call_deferred("run")
+-
+-func check(ok:bool,label:String)->void:
+-	checks+=1
+-	if not ok:
+-		failures+=1
+-		printerr("FAIL ",label)
+-
+-func _setup()->void:
+-	root.add_child(cam)
+-	root.add_child(fx)
+-	root.add_child(marks)
+-	marks.setup(land,Workshop.new(),1)
+-	if FileAccess.file_exists("res://vfx/clouds.dat"):
+-		fx.build(1)
+-		return
+-	# Source-only build: submit to empty MultiMeshes. Exercise the production
+-	# sampling, draw and recycle paths without claiming to test texture alpha.
+-	print("No vfx/clouds.dat: checking simulation and card submissions only")
+-	for capacity in FX.CAP:
+-		var mm:=MultiMesh.new()
+-		mm.transform_format=MultiMesh.TRANSFORM_3D
+-		mm.use_colors=true
+-		mm.instance_count=capacity
+-		fx.arrays.append(mm)
+-	fx.light=FX.Pulse.new()
+-	fx.add_child(fx.light)
+-	for j in FX.MAX_PUFFS:fx._free.append(FX.Puff.new())
+-	for j in FX.MAX_SHARDS:fx._spare.append(FX.Shard.new())
+-	fx.emitted.resize(FX.Source.size())
+-	fx.reset()
+-
+-func _reset(q:=1)->void:
+-	fx.reset()
+-	marks.clear()
+-	fx.quality=q
+-	marks.quality(q)
+-
+-func _state(x:float,z:float,distance:float,depth:float)->Dictionary:
+-	return {"id":0,"type":0,"live":true,"blaze":0.,"faults":{"motor":1.},"speed":9.,
+-		"pose":Transform3D(Basis.IDENTITY,Vector3(x,-depth,z)),"belts":Vector2.ONE*distance,"depth":depth}
+-
+-func _tick(s:Dictionary,dt:=STEP)->void:
+-	fx.tick(dt,cam,[s],[],[],land,false)
+-	marks.tick(dt,cam.position,[s])
+-
+-func _terrain()->void:
+-	for model in 2:
+-		for x:float in [0.,-345.,350.]:
+-			_reset()
+-			cam.position=Vector3(x,4.,18.)
+-			var v:=Vehicle.new(0,model,0,Vector2(x,8.),0.,"player",1)
+-			v.ground(land,true)
+-			v.speed=8.
+-			var valid:=true
+-			for j in 85:
+-				v.drive(land,STEP,{"throttle":1.})
+-				var s:=v.snapshot() # Current builds have no depth field.
+-				if x==0.:s.depth=1. # Even stale depth cannot turn the deck into a ford.
+-				var before:=hash(s)
+-				_tick(s)
+-				valid=valid and hash(s)==before
+-				for a in fx.cloud_list:
+-					if a.source==WAKE:
+-						valid=valid and a.p.y>=0. and a.p.y<.3 and land.wet(Vector2(a.p.x,a.p.z))
+-			var wet:=x!=0.
+-			check(valid and (fx.emitted[WAKE]>0)==wet and (fx.emitted[DUST]>0)!=wet and
+-				(marks._ripples.used>0)==wet,"vehicle %d, crossing x=%d"%[model,x])
+-	for start in [Vector2(8.5,9.),Vector2(100.,90.)]:
+-		_reset()
+-		cam.position=Vector3(start.x,5.,start.y+12.)
+-		var v:=Vehicle.new(0,0,0,start,0.,"player",1)
+-		for j in 45:
+-			v.p=start+Vector2.UP*(j*.14)
+-			v.belts=Vector2.ONE*(j*.14)
+-			v.ground(land,true)
+-			_tick(v.snapshot())
+-		check(fx.emitted[WAKE]==0 and fx.shards.is_empty() and marks._ripples.used==0 and
+-			fx.emitted[DUST]>0,"bridge overhang or dry ground at %s"%start)
+-	# Outside the ford only the left leading corner touches this sloping bank.
+-	_reset()
+-	cam.position=Vector3(333.,3.,33.)
+-	for j in 15:_tick(_state(333.,25.3-.14*j,.14*j,0.))
+-	var left:=fx.emitted[WAKE]>0 and marks._ripples.used>0
+-	for a in fx.cloud_list:
+-		if a.source==WAKE:left=left and a.p.x<333. and a.p.z<23.
+-	for r in marks._foam:
+-		if not r.is_empty():left=left and r.p.x<333. and land.wet(Vector2(r.p.x,r.p.z))
+-	check(left and not land.wet(Vector2(333.,23.34)),"one wet corner before the axle")
+-	_reset()
+-	var film:=Film.new()
+-	for j in 60:fx.tick(STEP,cam,[_state(333.,25.-.15*j,.15*j,.01)],[],[],film,false)
+-	check(fx.emitted[DUST]==0 and fx.emitted[WAKE]==0,"no dust in the 25 mm shoreline band")
+-
+-# Controlled motion beyond the ford. The sign of reported speed stays positive
+-# in reverse, and the pose advances at 60 Hz even on a faster display.
+-func _pass(speed:float,depth:float,q:=1,hz:=60,eye:=12.)->Vector2:
+-	_reset(q)
+-	cam.position=Vector3(100.,3.,10.+eye)
+-	var peak:=0.
+-	var pairs:=0
+-	var valid:=true
+-	var drawn:=false
+-	for j in hz+1:
+-		var travel:=speed*floorf(60.*j/hz)/60.
+-		var s:=_state(100.,10.-travel,travel,depth)
+-		s.velocity=Vector3.FORWARD*speed
+-		_tick(s,1./hz)
+-		var sides:=0
+-		for a in fx.cloud_list:
+-			if a.source!=WAKE:continue
+-			valid=valid and a.p.y>=0. and a.p.y<.3
+-			if a.ridge!=Vector3.ZERO:
+-				peak=maxf(peak,a.a)
+-			elif a.time<1./hz:
+-				var offset:Vector3=a.p-s.pose.origin
+-				valid=valid and -offset.z*signf(speed)>2. and a.v.x*offset.x>0. and a.v.z*speed<0.
+-				sides|=1 if offset.x<0. else 2
+-		if sides==3:pairs+=1
+-		if sides==1 or sides==2:valid=false
+-		for m in fx.shards:valid=valid and m.water and m.p.y>0. and m.p.y<.8
+-		drawn=drawn or fx.counts[0]+fx.counts[1]>0
+-	var visible:=depth<2.58 and eye<172.
+-	check(valid and fx.emitted[DUST]==0 and (pairs>0)==visible and drawn==visible and
+-		(marks._ripples.used>0)==visible,"paired spray v=%s depth=%s q=%d Hz=%d range=%s"%[speed,depth,q,hz,eye])
+-	if visible:check(not fx.shards.is_empty(),"outward droplets")
+-	else:check(fx.emitted[WAKE]==0 and fx.shards.is_empty(),"no hidden water emissions")
+-	return Vector2(fx.emitted[WAKE],peak)
+-
+-func _sight()->void:
+-	var weights:=[]
+-	for optic in [false,true]:
+-		_reset(2)
+-		fx.area=0.
+-		for j in 60:
+-			var s:=_state(100.-.14*j,8.,.14*j,1.)
+-			s.pose.basis=Basis(Vector3.UP,PI*.5)
+-			cam.position=Vector3(s.pose.origin.x,.75,8.)
+-			cam.look_at(cam.position+Vector3(-3.,-.65,0.))
+-			fx.tick(STEP,cam,[s],[],[],land,optic)
+-		weights.append(fx.area)
+-	check(weights[0]>0. and weights[1]<.2*weights[0],"own spray fades in the sight after a 90 degree turn")
+-	cam.basis=Basis.IDENTITY
+-
+-func _interruptions()->void:
+-	_reset()
+-	cam.position=Vector3(100.,3.,25.)
+-	var s:=_state(100.,17.,0.,1.)
+-	_tick(s)
+-	s.pose.origin.z-=.14
+-	s.belts+=Vector2.ONE*.14
+-	_tick(s)
+-	var initial:=fx.emitted[WAKE]
+-	var rings:=marks._ripples.cursor
+-	for j in 90:_tick(s)
+-	check(initial==fx.emitted[WAKE] and rings==marks._ripples.cursor and fx.cloud_list.is_empty() and
+-		fx.shards.is_empty(),"stop with residual belt travel")
+-	_reset()
+-	_tick(s)
+-	_tick(_state(100.,-3.,20.,1.))
+-	_tick(_state(100.,-4.,21.,1.),0.)
+-	_tick(_state(100.,-5.,22.,1.),.6)
+-	s.active=false
+-	_tick(s)
+-	s.active=true
+-	_tick(s)
+-	check(fx.emitted[WAKE]==0 and marks._ripples.used==0 and fx.shards.is_empty(),"jump, pause, stall, gap")
+-	_reset()
+-	for j in 45:
+-		s=_state(100.,17.-.14*j,.14*j,.4)
+-		s.depth=3. # Depth alone must work even before the pose catches up.
+-		_tick(s)
+-	check(fx.emitted[WAKE]==0 and marks._ripples.used==0,"submerged snapshot with a lagging pose")
+-	for j in 45:
+-		s=_state(100.,10.7-.14*j,6.3+.14*j,1.)
+-		_tick(s)
+-	initial=fx.emitted[WAKE]
+-	for j in 150:_tick(s)
+-	check(initial>0 and fx.emitted[WAKE]==initial and fx.cloud_list.is_empty() and
+-		fx.shards.is_empty() and marks._ripples.used==0,"wake drains completely at rest")
+-
+-func _stress()->void:
+-	_reset(2)
+-	cam.position=Vector3(82.,3.,30.)
+-	var bounded:=true
+-	var nodes:=fx.get_child_count()
+-	for j in 105:
+-		var units:=[]
+-		for id in 9:
+-			var s:=_state(60.+5.*id,17.-j*.2,j*.2,1.)
+-			s.id=id
+-			s.faults={}
+-			units.append(s)
+-		if j>=60:
+-			fx.on_event({"kind":"hit","victim":1,"mat":"metal","p":Vector3(82,1,5),"n":Vector3.UP,"ammo":1})
+-		fx.tick(STEP,cam,units,[],[],land,false)
+-		marks.tick(STEP,cam.position,units)
+-		if j==59:
+-			check(fx.refused_puffs==0 and fx.refused_shards==0 and fx._spare.size()>40,"reserve before impacts")
+-		bounded=bounded and fx.cloud_list.size()+fx._free.size()==FX.MAX_PUFFS and fx.shards.size()+fx._spare.size()==FX.MAX_SHARDS
+-		bounded=bounded and marks._ripples.used<=Prints.RIPPLES and fx.get_child_count()==nodes
+-		for k in 4:bounded=bounded and fx.counts[k]<=FX.CAP[k] and fx.arrays[k].visible_instance_count==fx.counts[k]
+-	check(bounded and fx.refused_shards>0 and fx.refused_puffs>0,"nine vehicles under pool saturation")
+-	_reset()
+-	check(fx._free.size()==489 and fx._spare.size()==284 and fx._tracks.is_empty() and Array(fx.counts).max()==0 and
+-		Array(fx.emitted).max()==0 and marks._belts.is_empty() and marks._ripples.used==0,"reset restores every pool")
+-
+-func run()->void:
+-	_setup()
+-	_terrain()
+-	var normal:=_pass(8.,1.)
+-	var slow:=_pass(2.,1.)
+-	var deep:=_pass(8.,2.3)
+-	check(slow.x<normal.x and slow.y<normal.y and deep.y<normal.y,"speed and immersion response")
+-	check(_pass(8.,1.,0).x<normal.x and _pass(8.,1.,2).x>normal.x,"three quality levels")
+-	check(_pass(8.,1.,1,30)==normal and _pass(8.,1.,1,120)==normal,"30/60/120 Hz and deterministic restart")
+-	_pass(-5.,1.)
+-	_pass(8.,3.)
+-	_pass(8.,1.,1,60,210.)
+-	_sight()
+-	_interruptions()
+-	_stress()
+-	check(fx.valid,"finite non-singular draw transforms")
+-	fx.free()
+-	marks.free()
+-	cam.free()
+-	print("WAKE ",checks-failures,"/",checks," failures=",failures)
+-	quit(1 if failures else 0)
+--- a/ThunderFord/project.godot
++++ b/ThunderFord/project.godot
+@@ -5,7 +5,7 @@
+ run/main_scene="res://deployment.tscn"
+ 
+ config/name="Гром за рекой"
+-config/version="0.3.0"
++config/version="0.2.0"
+ config/use_custom_user_dir=true
+ config/custom_user_dir_name="ThunderFord"
+ config/features=PackedStringArray("4.7", "GL Compatibility")
+@@ -35,7 +35,7 @@
+ [rendering]
+ renderer/rendering_method="gl_compatibility"
+ renderer/rendering_method.mobile="gl_compatibility"
+-anti_aliasing/quality/msaa_3d=0
++anti_aliasing/quality/msaa_3d=1
+ textures/default_filters/anisotropic_filtering_level=2
+ lights_and_shadows/directional_shadow/size=2048
+ environment/defaults/default_clear_color=Color(0.21, 0.235, 0.25, 1)
+--- a/ThunderFord/README.txt
++++ b/ThunderFord/README.txt
+@@ -1,9 +1,9 @@
+-ГРОМ ЗА РЕКОЙ     /     0.3.0
++ГРОМ ЗА РЕКОЙ     /     0.2.0
+ Одиночная танковая игра для Windows x64
+ 
+ ПЕРВЫЙ ВЫЕЗД
+ 
+-Запусти ThunderFord.exe. Все игровые данные внутри.
++Распакуй всю папку и открой ThunderFord.exe. Оставь ThunderFord.pck рядом с ним.
+ Для начала нажми 4, затем Enter. На полигоне можно стрелять без ответного огня.
+ Переключайся между «Стрижом» и «Вепрем» клавишей Tab в главном меню.
+ 
+@@ -95,12 +95,6 @@
+ закрой игру, сохрани копию всей папки профиля и скопируй нужную версию
+ под именем crossing.ini. Расширение .ini должно остаться последним.
+ 
+-На мелководье машина замедляется. Если пошёл отсчёт затопления, за 10 секунд
+-вернись ближе к берегу. На мелководье вода откачивается автоматически.
+-Мелкие преграды гасят скорость. Удерживай газ, чтобы продавить низкую стену.
+-По сараям и домам эффективнее бить осколочно-фугасными снарядами по стене.
+-Дым мешает видеть цель. Снаряд пролетает сквозь дым по обычной траектории.
+-
+ При низкой частоте кадров открой «Настройки» и выбери лёгкое качество графики.
+ Игра работает локально. Для запуска не требуется редактор Godot.
+ Лицензии движка и его компонентов приведены в THIRD-PARTY.txt.
+--- a/ThunderFord/valley/assembly.gd
++++ b/ThunderFord/valley/assembly.gd
+@@ -22,9 +22,6 @@
+ 	var end2: int = -1
+ 	var p: Vector2
+ 	var fallen: bool = false
+-	var batch_id := -1
+-	var slot := -1
+-	var dirty := false
+ 
+ class Batch:
+ 	var node: MultiMeshInstance3D
+@@ -44,11 +41,7 @@
+ var _facing := Vector2.ZERO
+ var _scale := 1.
+ var _stale := true
+-var _cursor := -1
+-const SLICE := 780
+ var _restored: Dictionary={}
+-var _connections:Dictionary={}
+-var _pending:Dictionary={}
+ var previous_draws := 0
+ var previous_tris := 0
+ var visible_stamps := 0
+@@ -79,9 +72,6 @@
+ 		if s.group==CABLE:
+ 			s.end1=int(records[offset+16])
+ 			s.end2=int(records[offset+17])
+-			for pole in [s.end1,s.end2]:
+-				if not _connections.has(pole):_connections[pole]=[]
+-				_connections[pole].append(j)
+ 			s.color=Color.WHITE
+ 		else:
+ 			s.color=Color(records[offset+16],records[offset+17],records[offset+18],records[offset+19])
+@@ -121,119 +111,82 @@
+ func invalidate() -> void:
+ 	_stale=true
+ 
+-# A collision changes one prop and, at most, its connected cables.
+-# Apply those changes on this frame without rebuilding every visible batch.
+-func changed_prop(id:int)->void:
+-	_pending[id]=true
+-	if _connections.has(id):
+-		for line:int in _connections[id]:_pending[line]=true
+-
+ func settle(id: int, transform0: Transform3D, tone: Color) -> void:
+ 	var s := _stamps[id]
+ 	if not s.fallen:
+ 		_restored[id]=[s.pose,s.color]
+-	s.dirty=true
+ 	s.fallen=true
+ 	s.pose=transform0
+ 	s.color=tone
+-	changed_prop(id)
++	_stale=true
+ 
+ func restore() -> void:
+ 	for id in _restored:
+ 		var s := _stamps[id]
+-		s.dirty=true
+ 		s.fallen=false
+ 		s.pose=_restored[id][0]
+ 		s.color=_restored[id][1]
+ 	_restored.clear()
+-	_pending.clear()
+ 	_stale=true
+ 
+-# Each visible stamp owns a slot. Removing one moves only the last
+-# member in its batch. Previously a single change could re-upload a row
+-# of trees and all the buildings after it on the same frame.
+-func _upload(batch:Batch, slot:int, i:int, stamp:Stamp)->void:
+-	batch.indices[slot]=i
+-	batch.mesh.set_instance_transform(slot,stamp.pose)
+-	batch.mesh.set_instance_custom_data(slot,stamp.color)
+-	stamp.slot=slot
+-	stamp.dirty=false
+-
+-func _place(i:int, stamp:Stamp, id:int)->void:
+-	if stamp.batch_id==id:
+-		if id>=0 and stamp.dirty:_upload(_batches[id],stamp.slot,i,stamp)
++func refresh(eye: Vector3, forward: Vector3, scale: float) -> void:
++	var here := Vector2(eye.x,eye.z)
++	var along := Vector2(forward.x,forward.z).normalized()
++	if not _stale and here.distance_squared_to(_last)<24.0 and along.dot(_facing)>.972 and absf(_scale-scale)<.07:
+ 		return
+-	if stamp.batch_id>=0:
+-		var old:=_batches[stamp.batch_id]
+-		old.writes-=1
+-		if stamp.slot!=old.writes:
+-			var swapped:=old.indices[old.writes]
+-			_upload(old,stamp.slot,swapped,_stamps[swapped])
+-		old.indices[old.writes]=-1
+-		visible_stamps-=1
+-		previous_tris-=old.count
+-		if old.writes==0:previous_draws-=1
+-	stamp.batch_id=id
+-	stamp.slot=-1
+-	if id<0:return
+-	var batch:=_batches[id]
+-	_upload(batch,batch.writes,i,stamp)
+-	if batch.writes==0:previous_draws+=1
+-	batch.writes+=1
+-	visible_stamps+=1
+-	previous_tris+=batch.count
+-
+-func refresh(eye: Vector3, forward: Vector3, scale: float) -> void:
+-	var here:=Vector2(eye.x,eye.z)
+-	var along:=Vector2(forward.x,forward.z).normalized()
+-	var delta2:=here.distance_squared_to(_last)
+-	var facing:=along.dot(_facing)
+-	var zoom:=absf(_scale-scale)
+-	# Ordinary motion is amortised. Teleports, cuts, destruction and
+-	# optics changes are synchronous so no hidden cover is exposed.
+-	var immediate:=_stale or delta2>400. or facing<.68 or zoom>.13
+-	if immediate or _cursor<0:
+-		if not immediate and delta2<22. and facing>.977 and zoom<.07:
+-			if _pending.is_empty():return
+-		else:
+-			_stale=false
+-			_last=here
+-			_facing=along
+-			_scale=scale
+-			_cursor=0
+-	var start:=maxi(0,_cursor)
+-	var stop:=_stamps.size() if immediate else (mini(_stamps.size(),start+SLICE) if _cursor>=0 else 0)
+-	var ranges:Array=LIMITS[_level]
+-	var original_count:=_land.props.size()
+-	var shadow_range:float=[40.,101.,157.][_level]
+-	var shadow2:=shadow_range*shadow_range
+-	var pending:=_pending.keys() if not immediate else []
+-	_pending.clear()
+-	for offset in range(start,stop+pending.size()):
+-		var i:int=offset if offset<stop else int(pending[offset-stop])
+-		if offset>=stop and i>=start and i<stop:continue
+-		var s:=_stamps[i]
+-		if s.detailed<0:continue
+-		if (i<original_count and _land.props[i].down and not s.fallen) or (s.group==CABLE and (_land.props[s.end1].down or _land.props[s.end2].down)):
+-			if s.batch_id>=0:_place(i,s,-1)
+-			continue
+-		var id:=s.simple
++	_stale=false
++	_last=here
++	_facing=along
++	_scale=scale
++	for batch in _batches:
++		batch.writes=0
++	var ranges: Array=LIMITS[_level]
++	var original_count := _land.props.size()
++	var shadow_range: float=[40.,101.,157.][_level]
++	var shadow2 := shadow_range*shadow_range
++	visible_stamps=0
++	for i in _stamps.size():
++		var s := _stamps[i]
++		if s.detailed<0:
++			continue
++		if i<original_count and _land.props[i].down and not s.fallen:
++			continue
++		if s.group==CABLE and (_land.props[s.end1].down or _land.props[s.end2].down):
++			continue
++		var delta := s.p-here
++		var distance2 := delta.length_squared()
++		var id := s.simple
+ 		if s.group!=RIDGE:
+-			var delta:=s.p-_last
+-			var distance2:=delta.length_squared()
+-			if distance2>shadow2 and delta.dot(_facing)<-14.0 and s.group!=TRACK and s.group!=BRIDGE and s.group!=CABLE:
+-				if s.batch_id>=0:_place(i,s,-1)
++			if distance2>shadow2 and delta.dot(along)<-14.0 and s.group!=TRACK and s.group!=BRIDGE and s.group!=CABLE:
+ 				continue
+-			var limits:Vector3=ranges[s.group]
+-			var dist:=sqrt(distance2)*_scale
+-			if dist>limits.z:id=-1
+-			elif dist<limits.x:id=s.detailed
+-			elif dist<limits.y:id=s.middle
+-		if id!=s.batch_id or s.dirty:_place(i,s,id)
+-	_cursor=-1 if stop==0 or stop==_stamps.size() else stop
++			var limits: Vector3=ranges[s.group]
++			var dist := sqrt(distance2)*scale
++			if dist>limits.z:
++				continue
++			if dist<limits.x:
++				id=s.detailed
++			elif dist<limits.y:
++				id=s.middle
++		if id<0:
++			continue
++		var batch := _batches[id]
++		var j := batch.writes
++		if batch.indices[j]!=i or s.fallen:
++			batch.indices[j]=i
++			batch.mesh.set_instance_transform(j,s.pose)
++			batch.mesh.set_instance_custom_data(j,s.color)
++		batch.writes+=1
++		visible_stamps+=1
++	previous_draws=0
++	previous_tris=0
+ 	for batch in _batches:
+-		if batch.capacity>0 and batch.mesh.visible_instance_count!=batch.writes:
++		if batch.capacity==0:
++			continue
++		if batch.mesh.visible_instance_count!=batch.writes:
+ 			batch.mesh.visible_instance_count=batch.writes
++		if batch.writes>0:
++			previous_draws+=1
++			previous_tris+=batch.count*batch.writes
+ 
+ func detail_mesh(id: int) -> ArrayMesh:
+ 	return _workshop.models[_stamps[id].detailed]
+--- a/ThunderFord/valley/collapse.gd
++++ b/ThunderFord/valley/collapse.gd
+@@ -6,8 +6,6 @@
+ const Assembly = preload("res://valley/assembly.gd")
+ const Workshop = preload("res://valley/workshop.gd")
+ const Land = preload("res://valley/land.gd")
+-const Ruins = preload("res://valley/ruins.gd")
+-var ruins:Ruins
+ const MOVING := 22
+ const SPLINTERS := 238
+ const PERMANENT := 164
+@@ -68,9 +66,6 @@
+ 
+ func setup(world: Land, assembly: Assembly, textures: Workshop, level: int) -> void:
+ 	_land=world
+-	ruins=Ruins.new()
+-	add_child(ruins)
+-	ruins.setup(world,textures.painted)
+ 	_objects=assembly
+ 	_k=level
+ 	for i in MOVING:
+@@ -88,7 +83,6 @@
+ 	_k=level
+ 
+ func clear() -> void:
+-	ruins.clear()
+ 	for f in _in_flight:
+ 		if f.visual!=null:
+ 			f.visual.visible=false
+@@ -182,7 +176,7 @@
+ 	if f.visual!=null:
+ 		f.visual.visible=false
+ 		_free.append(f.visual)
+-	if f.kind!=S.WALL and f.kind!=S.BLOCK:
++	if f.kind!=S.WALL:
+ 		_objects.settle(f.id,_tip(f,1.),_dim(f.color,.84))
+ 
+ func event(record: Dictionary, eye: Vector3) -> void:
+@@ -194,13 +188,6 @@
+ 	dir2=dir2.normalized()
+ 	var dir := Vector3(dir2.x,0.,dir2.y)
+ 	var near: bool=eye.distance_squared_to(p)<[78.*78.,117.*117.,169.*169.][_k]
+-	if q.kind==S.SHED or q.kind==S.BARN or q.kind==S.HOUSE:
+-		ruins.destroy(q,dir,near,record.get("point",p))
+-		if near:
+-			var strike:Vector3=record.get("point",p-dir*minf(q.size.x,q.size.y))
+-			_scatter(strike+Vector3.UP*.56,dir,1 if q.kind==S.HOUSE else 0,2.1)
+-			_scatter(p+Vector3.UP*q.h*.71,dir,0,1.4)
+-		return
+ 	var f := Fall.new()
+ 	f.id=q.id
+ 	f.kind=q.kind
+@@ -229,7 +216,7 @@
+ 			f.angle=.064
+ 			f.translation=dir*.73
+ 			burst=.3
+-		S.WALL,S.BLOCK:
++		S.WALL:
+ 			f.duration=.47
+ 			f.dims=Vector3(.97,.22,.87)
+ 			f.translation=Vector3.DOWN*.23
+@@ -239,12 +226,14 @@
+ 			for i in 3:
+ 				var at := q.p+q.u*((i-1)*q.size.x*.64)
+ 				_drop(2,Vector3(at.x,_land.height(at),at.y),Vector3(1.35,.68,.58),q.yaw)
+-		S.LOGS:
++		S.SHED,S.LOGS:
+ 			f.angle=.049
+ 			f.duration=.78
+ 			f.dims=Vector3(1.07,.147,1.06)
+ 			f.translation+=Vector3.DOWN*.142
+ 			burst=1.71
++			if q.kind==S.SHED:
++				_drop(2,p,Vector3(1.44,.95,1.22),q.yaw)
+ 		S.FENCE:
+ 			f.duration=.49
+ 			var away := q.v*(1. if dir2.dot(q.v)>=0 else -1.)
+@@ -279,7 +268,6 @@
+ 
+ func tick(dt: float) -> void:
+ 	if dt<=0.:return
+-	if not ruins._active.is_empty():ruins.step(dt)
+ 	for j in range(_in_flight.size()-1,-1,-1):
+ 		var f := _in_flight[j]
+ 		f.age+=dt
+--- a/ThunderFord/valley/fragments.gdshader
++++ /dev/null
+@@ -1,33 +0,0 @@
+-shader_type spatial;
+-render_mode diffuse_burley, specular_schlick_ggx;
+-uniform sampler2DArray tile : filter_linear_mipmap_anisotropic, repeat_enable;
+-uniform sampler2DArray grain : filter_linear_mipmap, repeat_enable;
+-varying flat float surface;
+-varying vec3 point;
+-varying flat vec3 dims;
+-void vertex(){
+-	dims=INSTANCE_CUSTOM.xyz;
+-	point=VERTEX*dims;
+-	surface=INSTANCE_CUSTOM.a;
+-}
+-void fragment(){
+-	float id=floor(surface+.5);
+-	vec3 v=point+.5*dims;
+-	bool roof=id>=7. && id<=9.;
+-	bool horizontal=dims.y<max(dims.x,dims.z) && dims.y<.3;
+-	vec2 coords=vec2(v.x+v.z,v.y);
+-	if(horizontal)coords=dims.x>dims.z?vec2(v.z+v.y,v.x):vec2(v.x+v.y,v.z);
+-	if(roof)coords=vec2(v.x,v.z+v.y);
+-	vec3 uvw=vec3(coords/(roof?3.25:2.58),id);
+-	vec3 paint=pow(max(texture(tile,uvw).rgb,vec3(.0001)),vec3(.87));
+-	vec3 patina=mix(vec3(.87),COLOR.rgb,.17);
+-	vec4 grain_sample=texture(grain,uvw);
+-	float light=roof?.73:.92;
+-	vec3 tone=paint*patina*light;
+-	ALBEDO=tone;
+-	EMISSION=tone*.14;
+-	NORMAL_MAP=vec3(grain_sample.rg,1.);
+-	NORMAL_MAP_DEPTH=roof?.38:.64;
+-	ROUGHNESS=max(.78,grain_sample.b);
+-	METALLIC=grain_sample.a*.2;
+-}
+--- a/ThunderFord/valley/fragments.gdshader.uid
++++ /dev/null
+@@ -1 +0,0 @@
+-uid://dstk3yt3w74vg
+--- a/ThunderFord/valley/land.gd
++++ b/ThunderFord/valley/land.gd
+@@ -3,7 +3,6 @@
+ ## The valley in metres. The simulation never needs to instantiate a Node.
+ ## See lab/earth.py for the survey, grid construction and map authoring.
+ signal broken(p: Vector3, kind: String)
+-signal crumbling(p:Vector3,extent:Vector3,axis:Vector3)
+ 
+ const SIZE := 1281
+ const SPAN := 640
+@@ -127,11 +126,6 @@
+ func wet(p: Vector2) -> bool:
+ 	return absf(p.y)<58 and height(p)<-.025
+ 
+-# Deck height belongs to vehicles crossing the bridge, bed height to waders.
+-func depth_at(p: Vector2) -> float:
+-	if absf(p.y)>58.:return 0.
+-	return maxf(0.,WATER-height(p))
+-
+ func _slot(p: Vector2) -> int:
+ 	return clampi(int(p.x+SPAN)>>4,0,79)+CELLS*clampi(int(p.y+SPAN)>>4,0,79)
+ 
+@@ -150,10 +144,7 @@
+ 
+ # Godot's Object.free() is reserved, so this query is called is_free().
+ func is_free(p: Vector2, r: float=2.0) -> bool:
+-	return _open_for(p,r,false)
+-
+-func _open_for(p: Vector2, r:float, wading:bool)->bool:
+-	if absf(p.x)>LIMIT-r or absf(p.y)>LIMIT-r or (not wading and _deep(p,r)):
++	if absf(p.x)>LIMIT-r or absf(p.y)>LIMIT-r or _deep(p,r):
+ 		return false
+ 	if r<=5.0:
+ 		for q: S in _fixed[_slot(p)]:
+@@ -168,22 +159,11 @@
+ 	return true
+ 
+ func resolve(p: Vector2, r: float) -> Vector2:
+-	return _resolve(p,r,false)
+-
+-func drive_surface()->bool:
+-	return not _cells.is_empty()
+-
+-func resolve_hull(p: Vector2, r: float) -> Vector2:
+-	return _resolve(p,r,true)
+-
+-func _resolve(p:Vector2,r:float,wading:bool)->Vector2:
+ 	var edge := LIMIT-r
+ 	var out := p.clampf(-edge,edge)
+ 	for pass_id in 5:
+ 		var prior := out
+-		# Spawn, orders and AI routes still choose bridges and safe fords.
+-		# A manually driven hull can enter the water anywhere along the bank.
+-		if not wading and _deep(out,r):
++		if _deep(out,r):
+ 			var j := roundi(out.x)+SPAN
+ 			var low := _left[j]-r-.03
+ 			var high := _right[j]+r+.03
+@@ -220,13 +200,13 @@
+ 		out=out.clampf(-edge,edge)
+ 		if out==prior:
+ 			return out
+-	if _open_for(out,r,wading):
++	if is_free(out,r):
+ 		return out
+ 	# Congested corners such as adjacent silo foundations.
+ 	for ring in range(1,17):
+ 		for ray in 12:
+ 			var test := out+Vector2.from_angle(ray*TAU/12.0)*(ring*.93)
+-			if _open_for(test,r,wading):
++			if is_free(test,r):
+ 				return test
+ 	return out
+ 
+@@ -235,7 +215,7 @@
+ 		_dirty.append(q)
+ 		q.dirty=true
+ 
+-func _smash(q: S, dir: Vector2, contact:=Vector3.INF) -> void:
++func _smash(q: S, dir: Vector2) -> void:
+ 	if q.down:
+ 		return
+ 	_touch(q)
+@@ -245,12 +225,8 @@
+ 		if _nav!=null:
+ 			_rebuild_area(q)
+ 	var p := Vector3(q.p.x,q.y,q.p.y)
+-	var record:Dictionary={"op":"break","id":q.id,"p":p,"dir":dir.normalized()}
+-	if contact.is_finite():record.point=contact
+-	changes.append(record)
++	changes.append({"op":"break","id":q.id,"p":p,"dir":dir.normalized()})
+ 	broken.emit(p,MATERIAL[q.kind])
+-	if q.kind==S.HOUSE or q.kind==S.BARN or q.kind==S.SHED:
+-		crumbling.emit(p,Vector3(q.size.x,q.h,q.size.y),Vector3(q.u.x,0,q.u.y))
+ 
+ func rush(p: Vector2, direction: Vector2, speed: float, heavy: bool) -> void:
+ 	if absf(speed)<.055:
+@@ -260,70 +236,6 @@
+ 		if q.down or q.distance_squared(p)>radius*radius:
+ 			continue
+ 		_smash(q,direction if speed>=0. else -direction)
+-
+-static func _barrier(q:S)->bool:
+-	return q.kind==S.WALL or q.kind==S.LOGS or (q.kind==S.BLOCK and q.h<1.5)
+-
+-static func _work(q:S)->float:
+-	if q.kind==S.LOGS:return 3.
+-	if q.kind==S.BLOCK:return 2.4
+-	return 2. if q.h>1.55 else 1.65
+-
+-# Kinetic work is represented as a speed reduction. The second component
+-# drives a single suspension impulse. Props leave the index logically on
+-# first contact, so neither effect can repeat on the same broken obstacle.
+-func hull_contact(p:Vector2,forward:Vector2,motion:Vector2,speed:float,heavy:bool,dt:float,pressing:bool)->Vector2:
+-	var side:=Vector2(-forward.y,forward.x)
+-	var resistance:=0.
+-	var bump:=0.
+-	var mass_scale:=.79 if heavy else 1.
+-	for q:S in _cells[_slot(p)]:
+-		if q.down or (not q.fragile and not _barrier(q)):continue
+-		var delta:=q.p-p
+-		if absf(delta.x)>q.bounds.x+3.7 or absf(delta.y)>q.bounds.y+3.7:continue
+-		# Four separating axes. Include the hull extremities before the
+-		# three support circles resolve a solid object and stop the vehicle.
+-		var fu:=absf(forward.dot(q.u))
+-		var fv:=absf(forward.dot(q.v))
+-		var along:=delta.dot(forward)
+-		var across:=delta.dot(side)
+-		if absf(along)>3.22+fu*q.size.x+fv*q.size.y:continue
+-		if absf(across)>1.63+fv*q.size.x+fu*q.size.y:continue
+-		var u:=delta.dot(q.u)
+-		var v:=delta.dot(q.v)
+-		if absf(u)>q.size.x+3.22*fu+1.63*fv:continue
+-		if absf(v)>q.size.y+3.22*fv+1.63*fu:continue
+-		var nearest:=delta-q.u*clampf(u,-q.size.x,q.size.x)-q.v*clampf(v,-q.size.y,q.size.y)
+-		var cosine:=motion.dot(nearest.normalized())
+-		if cosine<.015 and nearest.length_squared()>.02:continue
+-		var hit_speed:=speed*maxf(.08,cosine)
+-		var cost:=.08
+-		if _barrier(q):
+-			var capacity:=_work(q)
+-			var gate:=capacity*1.98*mass_scale*sqrt(maxf(.0,1.-q.fatigue/capacity))
+-			if hit_speed<gate:
+-				# Continued throttle can push a wall over from rest. A hull
+-				# that is merely parked alongside it applies no breaking force.
+-				if not pressing or cosine<.16:continue
+-				_touch(q)
+-				q.fatigue+=dt*1.16*cosine/mass_scale
+-				if q.fatigue<capacity:continue
+-			cost=.16+capacity*.065
+-		else:
+-			match q.kind:
+-				S.HAZEL:cost=.016
+-				S.FENCE:cost=.065
+-				S.BOX,S.DRUM:cost=.048
+-				S.HAY:cost=.056
+-				S.CART,S.POLE:cost=.1
+-				S.OAK,S.FIR,S.POPLAR,S.APPLE:cost=.074+q.size.x*.29
+-				S.SHED:cost=.19
+-			if speed<.05 and not pressing:continue
+-		var drag:=cost*mass_scale*lerpf(.42,1.,clampf(cosine,0.,1.))
+-		resistance+=drag
+-		bump=maxf(bump,clampf(.16+drag*2.6,.15,1.)*lerpf(.43,1.,smoothstep(.7,9.,speed)))
+-		_smash(q,motion,Vector3(p.x+nearest.x,q.y+.8,p.y+nearest.y))
+-	return Vector2(minf(.53,resistance),bump)
+ 
+ func impact(hit: Dictionary, power: float, direction: Vector3) -> void:
+ 	if hit.is_empty():
+@@ -347,16 +259,11 @@
+ 				changes.append({"op":"pane","p":p,"id":id,"n":hit.n,"key":key})
+ 				broken.emit(p,"glass")
+ 		if q.fragile:
+-			_smash(q,fwd,p)
+-		elif (q.kind==S.BARN or q.kind==S.HOUSE) and kind!="glass" and not q.down:
+-			_touch(q)
+-			var resistance:=5.2 if q.kind==S.BARN else (11.8 if q.h>8.65 else 8.6)
+-			q.fatigue+=power if power>=1.5 else power*.60
+-			if q.fatigue>=resistance:_smash(q,fwd,p)
+-		elif _barrier(q):
++			_smash(q,fwd)
++		elif q.kind==S.WALL or q.kind==S.LOGS:
+ 			_touch(q)
+ 			q.fatigue+=power
+-			if q.fatigue>=_work(q):
++			if q.fatigue>=(2.0 if q.kind==S.WALL else 3.0):
+ 				_smash(q,fwd)
+ 		if not q.down and kind!="glass":
+ 			changes.append({"op":"scar","p":p,"id":id,"n":hit.n,"power":power,"mat":kind})
+--- a/ThunderFord/valley/prints.gd
++++ b/ThunderFord/valley/prints.gd
+@@ -49,8 +49,6 @@
+ 	var start_fade := .21
+ 	var remaining := 0.
+ 	var last_water: float = -10.
+-	var last_motion := 0.
+-	var foam := 0.
+ 	var frame := -1
+ 	var wet := false
+ 	var wide := false
+@@ -268,10 +266,10 @@
+ 	var basis0 := Basis(Vector3.UP,angle).scaled_local(Vector3(scale.x,1.,scale.y))
+ 	return pool.place(Transform3D(basis0,at),Color(kind,tone,opacity,1.))
+ 
+-func _ring(p: Vector3, amount: float, active: bool, opacity: float=.73) -> void:
++func _ring(p: Vector3, amount: float, active: bool) -> void:
+ 	var id := _ground(_ripples,p,Vector2(.34,.34),0.,6,1.,1.)
+ 	_foam[id]={"time":_clock,"p":p,"power":amount,"life":1.52 if active else 2.21,
+-		"yaw":_random.randf()*TAU,"wake":active,"opacity":opacity}
++		"yaw":_random.randf()*TAU,"wake":active}
+ 
+ func _water() -> void:
+ 	var active := false
+@@ -291,9 +289,7 @@
+ 		var dims := Vector3(.57+.38*scale,1.,1.08+.74*scale) if wake else Vector3(scale,1.,scale*.91)
+ 		var b := Basis(Vector3.UP,float(record.yaw)).scaled_local(dims)
+ 		_ripples.mm.set_instance_transform(j,Transform3D(b,p))
+-		var alpha := float(record.opacity)*(1.-t)
+-		if wake:alpha*=smoothstep(0.,.05,t)
+-		_ripples.mm.set_instance_custom_data(j,Color(6,1.,alpha,0. if wake else 1.))
++		_ripples.mm.set_instance_custom_data(j,Color(6,1.,(.51 if wake else .73)*(1-t),0. if wake else 1.))
+ 	if not active:_ripples.clear()
+ 
+ func _dry(belt: Belt, a: Vector2, b: Vector2, u: Vector2, v: Vector2) -> void:
+@@ -325,10 +321,9 @@
+ func _wake(belt: Belt, p: Vector2, edge: bool) -> void:
+ 	belt.start_fade=0.
+ 	belt.remaining=RUNOUT
+-	if belt.foam<.04:return
+-	if _clock-belt.last_water>=(.055 if edge else [.21,.14,.12][_level]):
++	if _clock-belt.last_water>=(.055 if edge else .14):
+ 		var slot := _ripples.cursor
+-		_ring(Vector3(p.x,.012,p.y),.57+.47*belt.foam,true,.51*belt.foam)
++		_ring(Vector3(p.x,.012,p.y),1.04,true)
+ 		var dir := p-belt.p
+ 		if dir.length_squared()<.0001:dir=belt.forward
+ 		_foam[slot].yaw=atan2(dir.x,dir.y)
+@@ -361,12 +356,11 @@
+ 	belt.forward=forward
+ 	belt.wet=wet
+ 
+-func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool, visibility: float) -> void:
++func _trail(id: int, p: Vector2, phase: float, forward: Vector2, wide: bool) -> void:
+ 	while _belts.size()<=id:
+ 		_belts.append(Belt.new())
+ 	var belt := _belts[id]
+-	var step := p-belt.previous
+-	var motion := step.length()
++	var motion := p.distance_to(belt.previous)
+ 	var travel := absf(phase-belt.phase)
+ 	var gap := belt.frame!=_frame-1 or belt.wide!=wide or belt.wreck
+ 	# Compare consecutive samples, independently of the last emitted mark.
+@@ -378,13 +372,6 @@
+ 		belt.p=p
+ 		belt.forward=forward
+ 		belt.wet=_land.wet(p)
+-		belt.last_motion=_clock
+-	elif motion>.0001:
+-		var speed := motion/maxf(.001,_clock-belt.last_motion)
+-		belt.last_motion=_clock
+-		belt.foam=visibility*smoothstep(.2,1.4,speed)*(.39+.61*smoothstep(.8,9.,speed))
+-	else:
+-		belt.foam=0.
+ 	belt.previous=p
+ 	belt.phase=phase
+ 	belt.frame=_frame
+@@ -395,15 +382,7 @@
+ 		return
+ 	var turn := belt.forward.angle_to(forward)
+ 	var wet := _land.wet(p)
+-	# A leading shoe can cross the bank while its axle is still dry. Use a
+-	# quiet expanding ring here, leaving the tread and wet runout untouched.
+-	if not wet and not belt.wet and belt.foam>.1 and _clock-belt.last_water>.48:
+-		var tip := p+forward*(2.79*signf(step.dot(forward)))
+-		if _land.wet(tip):
+-			_ring(Vector3(tip.x,.012,tip.y),.65+.53*belt.foam,false,.32*belt.foam)
+-			belt.last_water=_clock
+-	# A repeated pose can finish a dry ribbon, but must never stamp new foam.
+-	if dst<.52 and absf(turn)<.19 and wet==belt.wet and (wet or motion>.0001 or dst<.035):
++	if dst<.52 and absf(turn)<.19 and wet==belt.wet and (motion>.0001 or dst<.035):
+ 		return
+ 	var pieces := maxi(ceili(dst/.84),ceili(absf(turn)/.21))
+ 	var start := belt.p
+@@ -419,7 +398,7 @@
+ 		_segment(belt,q,axis,_land.wet(q))
+ 	_segment(belt,p,forward,wet)
+ 
+-func _vehicle(s: Dictionary, eye: Vector3, dt: float) -> void:
++func _vehicle(s: Dictionary) -> void:
+ 	var id: int=s.id
+ 	if id<0 or not s.get("active",true):return
+ 	var pose: Transform3D=s.pose
+@@ -436,13 +415,8 @@
+ 			_belts[id*2+1].wreck=true
+ 			_ground(_silt,pose.origin,Vector2(7.7,9.1),float(s.yaw),2,1.,.94)
+ 		return
+-	var visibility := 0.
+-	# Test the centre support too when a track overhangs the bridge deck.
+-	if dt>0. and dt<=.4 and pose.origin.y<2.4 and _land.height(c)<2.4:
+-		var depth := maxf(float(s.get("depth",0.0)),-pose.origin.y)
+-		visibility=(1.-smoothstep(139.,172.,pose.origin.distance_to(eye)))*(1.-smoothstep(1.28,2.58,depth))
+-	_trail(id*2,c-lateral*Vehicle.HALF_GAUGE,phases.x,forward,wide,visibility)
+-	_trail(id*2+1,c+lateral*Vehicle.HALF_GAUGE,phases.y,forward,wide,visibility)
++	_trail(id*2,c-lateral*Vehicle.HALF_GAUGE,phases.x,forward,wide)
++	_trail(id*2+1,c+lateral*Vehicle.HALF_GAUGE,phases.y,forward,wide)
+ 
+ func _scar(p: Vector3, normal: Vector3, id: int, kind: int, size: float) -> void:
+ 	var horizontal := (Vector3.UP if absf(normal.y)<.92 else Vector3.RIGHT).cross(normal).normalized()
+@@ -502,7 +476,7 @@
+ 	_max_step=clampf((maxf(dt,8./60.) if dt>=.066 else dt)*20.+.32,.8,3.75)
+ 	_recenter(eye)
+ 	for v: Dictionary in vehicles:
+-		_vehicle(v,eye,dt)
++		_vehicle(v)
+ 	_flush()
+ 	if _ripples.used>0:
+ 		_water()
+--- a/ThunderFord/valley/ridge.gdshader.uid
++++ /dev/null
+@@ -1 +0,0 @@
+-uid://2lhuv5xvp31c
+--- a/ThunderFord/valley/ruins.gd
++++ /dev/null
+@@ -1,251 +0,0 @@
+-extends Node3D
+-## A building is split into panels, braces, rafters, purlins and roof sheets.
+-## Each section keeps its dimensions throughout the fall. Only the pose and
+-## the support point change. Geometry is instanced once per damaged building.
+-const Land=preload("res://valley/land.gd")
+-const S=preload("res://valley/scenery.gd")
+-const MAX_SITES:=38
+-const CORE:=Color("594330")
+-const LIGHT_WOOD:=Color("907451")
+-const SLATE:=Color("5b6264")
+-const TILE:=Color("824632")
+-const PALE:=Color("b09b79")
+-
+-class Piece:
+-	var start:Vector3
+-	var end:Vector3
+-	var initial:Quaternion
+-	var final:Quaternion
+-	var size:Vector3
+-	var shade:Color
+-	var delay:float
+-	var duration:float
+-	var slot:int
+-	var pivot:Vector3
+-	var mode:int
+-	var bank:MultiMesh
+-	var hop:float
+-	var pose:Transform3D
+-
+-var _world:Land
+-var _active:Array[Piece]=[]
+-var _sites:Array[MultiMeshInstance3D]=[]
+-var _rng:=RandomNumberGenerator.new()
+-var _box:BoxMesh
+-var _bits:Array[Piece]=[]
+-var _batch:MultiMesh
+-var _center:Vector3
+-var _base:Basis
+-var _push:Vector3
+-var _w:float
+-var _d:float
+-var _h:float
+-var _low:float
+-var _impact:Vector3
+-var _near:=true
+-var _large:=false
+-var _roof_id:=8.
+-var _wall_id:=10.
+-
+-func setup(ground:Land,paint:ShaderMaterial)->void:
+-	_world=ground
+-	_box=BoxMesh.new()
+-	_box.size=Vector3.ONE
+-	var mat:=ShaderMaterial.new()
+-	mat.shader=preload("res://valley/fragments.gdshader")
+-	if paint:
+-		mat.set_shader_parameter("tile",paint.get_shader_parameter("tile"))
+-		mat.set_shader_parameter("grain",paint.get_shader_parameter("grain"))
+-	_box.material=mat
+-
+-func clear()->void:
+-	_active.clear()
+-	_bits.clear()
+-	_batch=null
+-	for site in _sites:
+-		site.visible=false
+-		site.queue_free()
+-	_sites.clear()
+-
+-func _noise(span:float)->float:
+-	return _rng.randf_range(-span,span)
+-
+-func _extent(b:Basis,dim:Vector3)->float:
+-	return .5*(absf(b.x.y)*dim.x+absf(b.y.y)*dim.y+absf(b.z.y)*dim.z)
+-
+-func _piece(local:Vector3,size:Vector3,turn:Basis,fallen:Basis,color:Color,shift:Vector3,start:float,layer:float,mode:int,hinge:=Vector3.ZERO)->void:
+-	var part:=Piece.new()
+-	part.slot=_bits.size()
+-	part.size=size
+-	part.bank=_batch
+-	part.mode=mode
+-	part.start=_center+_base*local
+-	part.initial=(_base*turn).get_rotation_quaternion()
+-	var slope:=.12 if mode!=2 else .20
+-	var stop:=Basis.from_euler(Vector3(_noise(slope),_noise(.26),_noise(slope)))*_base*fallen
+-	part.final=stop.get_rotation_quaternion()
+-	part.end=part.start+_base*shift+_push*_rng.randf_range(.18,1.14)
+-	part.pivot=_base*hinge
+-	var point:=Vector2(part.end.x,part.end.z)
+-	part.end.y=_world.height(point)+_extent(stop,size)+layer+.013
+-	var v:=_rng.randf_range(.77,1.07)
+-	part.shade=Color(color.r*v,color.g*v,color.b*v,1.)
+-	# Progression travels from the impact side to the opposite bearing wall.
+-	part.delay=start+clampf(part.start.distance_to(_impact)*.029,0.,.43)+_rng.randf_range(0.,.072)
+-	part.duration=clampf(sqrt(maxf(.4,part.start.y-part.end.y)*2./9.81),.38,1.26)*_rng.randf_range(.94,1.15)
+-	if mode==2:
+-		part.duration*=.82
+-	elif hinge!=Vector3.ZERO:
+-		part.duration*=1.27
+-	part.hop=_rng.randf_range(.035,.17)
+-	_bits.append(part)
+-
+-func _wall(side:float,gable:bool,wall:Color,brick:bool)->void:
+-	var normal:=Vector3(side,0,0) if gable else Vector3(0,0,side)
+-	var width:=_d if gable else _w
+-	var distance:=_w if gable else _d
+-	var u:=Vector3.UP.cross(normal)
+-	var frame:=Basis(u,Vector3.UP,normal)
+-	var n:=clampi(roundi(width*2./1.55),3,10)
+-	var step:=width*2./n
+-	var wall_center:=normal*distance
+-	var axis:=frame.x
+-	var flip:=1. if (_base*normal).dot(_push)>.26 else -1.
+-	var flat:=Basis(axis,flip*PI*.5)*frame
+-	for i in n:
+-		var x:float=(i+.5)*step-width
+-		var line:=wall_center+u*x
+-		var high:=_low
+-		if gable:high+=(_h-_low)*maxf(0.,1.-(absf(x)+step*.28)/width)
+-		var toward:=flip
+-		if _rng.randf()<.24:toward=-toward
+-		var finish:=Basis(axis,toward*PI*.5)*frame
+-		var tracks:=2 if high>4.7 or brick else 1
+-		var cut:=high*_rng.randf_range(.42,.58)
+-		for row in tracks:
+-			var height:=high if tracks==1 else (cut if row==0 else high-cut)
+-			var y:=height*.5+(cut if row>0 else 0.)
+-			var center:=line+Vector3.UP*y
+-			var shift:=normal*toward*height*_rng.randf_range(.27,.57)+u*_noise(.46)
+-			var delay:=.026+row*.084
+-			var pile:=_rng.randf_range(.0,.13)+row*.087
+-			var depth:=.29 if brick else .132
+-			var dims:=Vector3(step*.985,height*.997,depth)
+-			_piece(center,dims,frame,finish,wall,shift,delay,pile,1 if brick else 0,Vector3.DOWN*height*.5)
+-		var post:=line-u*(step*.46)+normal*.08
+-		var beam_height:=_low*_rng.randf_range(.73,1.)
+-		_piece(post+Vector3.UP*beam_height*.5,Vector3(.149,beam_height,.17),frame,flat,CORE,normal*flip*beam_height*.42,.122,.11,0,Vector3.DOWN*beam_height*.5)
+-		if i%2==0:
+-			var nub:=_rng.randf_range(.17,.87)
+-			_piece(post+Vector3.UP*nub*.5,Vector3(.204,nub,.212),frame,frame,CORE,-normal*.11,.08,0.,0)
+-	var diagonal:=Basis(normal,.48*side)*frame
+-	_piece(wall_center+Vector3.UP*_low*.54+normal*.114,Vector3(width*1.15,.106,.124),diagonal,Basis(Vector3.UP,.1)*frame,CORE,normal*.38,.19,.19,0)
+-
+-func _roof(side:float,cover:Color)->void:
+-	var d:=_d+.36
+-	var slope:=(_h-_low)/_d
+-	var pitch:=atan(slope)*side
+-	var length:=d*sqrt(1.+slope*slope)
+-	var frame:=Basis(Vector3.RIGHT,pitch)
+-	var n:=clampi(ceili(_w*2./1.08),6,15)
+-	var width:=(_w*2.+.64)/float(n)
+-	for i in n:
+-		var along:float=(i-(n-1)*.5)*width
+-		var pos:=Vector3(along,_h-d*slope*.5,side*d*.5)
+-		var turn:=Basis.from_euler(Vector3(_noise(.25),_noise(.28),_noise(.13)))
+-		var shift:=Vector3(_noise(.52),0.,-side*_rng.randf_range(.08,.68))
+-		var delay:=.012+absf(along)*.012
+-		var height:=_rng.randf_range(.14,.37)
+-		_piece(pos,Vector3(width*.986,.12,length),frame,turn,cover,shift,delay+.048,height+.12,2)
+-		_piece(pos+Vector3(-width*.475,-.105,0),Vector3(.117,.178,length+.12),frame,turn,CORE,shift,delay,height,0)
+-	var edge:=Vector3(0.,_low-.24,side*d)
+-	for i in 2:
+-		var dir:float=(-1. if i==0 else 1.)
+-		_piece(edge+Vector3(dir*_w*.5,0.,0.),Vector3(_w+.32,.19,.14),frame,Basis(Vector3.UP,_noise(.44)),LIGHT_WOOD,Vector3(dir*.2,0.,side*.5),.1,.16,0)
+-
+-func destroy(q:S,push:Vector3,visible_now:bool,point:Vector3)->void:
+-	_rng.seed=925423+q.id*317
+-	_center=Vector3(q.p.x,q.y,q.p.y)
+-	_base=Basis(Vector3.UP,q.yaw)
+-	_push=push
+-	_impact=point
+-	if _impact.distance_squared_to(_center)<.06:_impact=_center-_push*minf(q.size.x,q.size.y)
+-	_w=q.size.x
+-	_d=q.size.y
+-	_h=q.h
+-	_low=_h-minf(_h*.42,_d*.72)
+-	_near=visible_now
+-	_large=q.kind!=S.SHED
+-	var home:=q.kind==S.HOUSE
+-	_roof_id=[7.,8.,7.,9.][q.style%4] if home else [8.,7.,9.][q.style%3]
+-	_wall_id=[0.,3.,2.,1.][q.style%4] if home else [10.,12.,11.][q.style%3]
+-	var wall:=PALE if home else (LIGHT_WOOD if q.style%2==0 else Color("68533d"))
+-	var cover:=TILE if (home and q.style%2==0) or (not home and q.style%3==1) else SLATE
+-	if _sites.size()>=MAX_SITES:
+-		var discard:MultiMeshInstance3D=_sites.pop_front()
+-		for j in range(_active.size()-1,-1,-1):
+-			if _active[j].bank==discard.multimesh:_active.remove_at(j)
+-		discard.visible=false
+-		discard.queue_free()
+-	var site:=MultiMeshInstance3D.new()
+-	_batch=MultiMesh.new()
+-	_batch.transform_format=MultiMesh.TRANSFORM_3D
+-	_batch.use_colors=true
+-	_batch.use_custom_data=true
+-	_batch.mesh=_box
+-	site.name="Fallen_%d"%q.id
+-	site.multimesh=_batch
+-	site.visibility_range_end=262.
+-	_sites.append(site)
+-	add_child(site)
+-	_bits.clear()
+-	for s:float in [-1.,1.]:
+-		_wall(s,false,wall,home)
+-		_wall(s,true,wall,home)
+-		_roof(s,cover)
+-		_piece(Vector3(s*_w*.5,_h-.15,0.),Vector3(_w+.15,.22,.18),Basis.IDENTITY,Basis(Vector3.UP,_noise(.37)),CORE,Vector3(_noise(.42),0.,_noise(.74)),.103,.47,0)
+-	# Short nonuniform secondary fragments interrupt the silhouette.
+-	for j in (30 if _large else 21):
+-		var lengths:=Vector3(_rng.randf_range(.25,1.35),.12,_rng.randf_range(.13,.29))
+-		if home:lengths=Vector3(_rng.randf_range(.2,.83),_rng.randf_range(.17,.38),.4)
+-		var start:=Vector3(_noise(_w),_rng.randf_range(.86,_low),_noise(_d))
+-		var turn:=Basis.from_euler(Vector3(_noise(.34),_noise(PI),_noise(.28)))
+-		_piece(start,lengths,turn,turn,wall,Vector3(_noise(2.15),0.,_noise(2.15)),.11,_rng.randf_range(.013,.27),1 if home else 0)
+-	_batch.instance_count=_bits.size()
+-	for part in _bits:
+-		_batch.set_instance_color(part.slot,part.shade)
+-		var texture_id:=_roof_id if part.mode==2 else _wall_id
+-		if minf(part.size.x,part.size.z)<.23 and maxf(part.size.x,part.size.y)<.42:texture_id=10.
+-		elif minf(part.size.x,part.size.z)<.23 and part.size.y<.23:texture_id=11.
+-		elif part.mode==1 and part.size.y<.62:texture_id=5.
+-		_batch.set_instance_custom_data(part.slot,Color(part.size.x,part.size.y,part.size.z,texture_id))
+-		if _near:
+-			part.pose=Transform3D(Basis(part.initial).scaled_local(part.size),part.start)
+-			_batch.set_instance_transform(part.slot,part.pose)
+-			_active.append(part)
+-		else:
+-			_batch.set_instance_transform(part.slot,Transform3D(Basis(part.final).scaled_local(part.size),part.end))
+-	_bits.clear()
+-
+-func step(dt:float)->void:
+-	for j in range(_active.size()-1,-1,-1):
+-		var p:=_active[j]
+-		p.delay-=dt
+-		if p.delay>0.:continue
+-		var t:float=-p.delay/p.duration
+-		var u:=minf(t,1.)
+-		var weight:=u*u*(1.48-.48*u)
+-		var rotation:=Basis(p.initial.slerp(p.final,weight))
+-		var at:=p.start.lerp(p.end,weight)
+-		if p.pivot!=Vector3.ZERO:
+-			# The lower edge of a wall stays planted until it tears away.
+-			var pin:=p.start+p.pivot-rotation*(Basis(p.initial).inverse()*p.pivot)
+-			at=pin.lerp(at,smoothstep(.06,.92,u))
+-		else:
+-			at.y=lerpf(p.start.y,p.end.y,u*u)
+-		if t>=1.:
+-			var bounce:=clampf((t-1.)*3.65,0.,1.)
+-			at=p.end+Vector3.UP*(4.*p.hop*bounce*(1.-bounce))
+-			if bounce>=1.:_active.remove_at(j)
+-		p.pose=Transform3D(rotation.scaled_local(p.size),at)
+-		p.bank.set_instance_transform(p.slot,p.pose)
+--- a/ThunderFord/valley/ruins.gd.uid
++++ /dev/null
+@@ -1 +0,0 @@
+-uid://dod4px11t67ci
+--- a/ThunderFord/valley/stage.gd
++++ b/ThunderFord/valley/stage.gd
+@@ -189,7 +189,11 @@
+ 	_prints.clear()
+ 	_sync_ink()
+ 	_collapse.clear()
+-	# Assembly keeps the dense indices and refreshes only changed poses.
++	# A settled prop can keep its batch index when restored. In that case
++	# Assembly's index cache would skip uploading the upright pose and tint.
++	if not _dressing._restored.is_empty():
++		for batch in _dressing._batches:
++			batch.indices.fill(-1)
+ 	_dressing.restore()
+ 	if _eye.is_finite():
+ 		_dressing.refresh(_eye,_forward,_focus)
+@@ -210,7 +214,7 @@
+ 		_prints.event(record)
+ 		if record.op=="break":
+ 			_collapse.event(record,eye)
+-			_dressing.changed_prop(record.id)
++			_dressing.invalidate()
+ 		_cursor+=1
+ 	var center := _prints.center
+ 	_prints.tick(delta,eye,vehicles)
+--- a/ThunderFord/vfx/atmosphere.gd
++++ b/ThunderFord/vfx/atmosphere.gd
+@@ -15,7 +15,6 @@
+ const BLAZE := Color(1.,.26,.043)
+ const WHITE := Color(1.,.94,.76)
+ const SPRAY := Color(.75,.83,.86)
+-const FOAM := Color(.87,.92,.91)
+ const SOOT := Color(.32,.348,.35)
+ const PORTS := [Vector3(.756,1.493,3.037),Vector3(.812,1.445,3.053)]
+ const GAUGE := 1.265
+@@ -41,7 +40,6 @@
+ 	var depth:float
+ 	var source:int
+ 	var owner:int
+-	var ridge:Vector3 # horizontal tangent of a foam crest, zero for round cards
+ 
+ class Shard:
+ 	var p:Vector3
+@@ -52,7 +50,6 @@
+ 	var w:float
+ 	var length:float
+ 	var water:bool
+-	var owner:int
+ 	var contact:float
+ 
+ # Each outlet has its own spacing and random stream. Camera changes and
+@@ -74,7 +71,6 @@
+ 	var pipe:=1.
+ 	var exhaust:Outlet
+ 	var fire:Outlet
+-	var bow:Outlet
+ 	var belts:Array[Outlet]
+ 	func _init(id:int,base:Transform3D,type:int,alive:bool) -> void:
+ 		pose=base
+@@ -84,7 +80,6 @@
+ 		exhaust=Outlet.new(key+1)
+ 		fire=Outlet.new(key+2)
+ 		belts=[Outlet.new(key+3),Outlet.new(key+4)]
+-		bow=Outlet.new(key+5)
+ 		if id%2:pipe=-1.
+ 
+ var arrays:Array[MultiMesh]=[]
+@@ -108,27 +103,7 @@
+ var _view:=Vector2.ONE
+ var _has_height:=false
+ var _has_road:=false
+-## A single projected light for a blast. Its falloff is evaluated on the
+-## visible surfaces, so no per-object light list changes during a shot.
+-class Pulse extends MeshInstance3D:
+-	var shader:=ShaderMaterial.new()
+-	var light_energy:=0.:
+-		set(value):
+-			light_energy=value
+-			shader.set_shader_parameter("power",value)
+-			visible=value>.001
+-	func _init()->void:
+-		var panel:=QuadMesh.new()
+-		panel.size=Vector2(2.,2.)
+-		shader.shader=preload("res://vfx/pulse.gdshader")
+-		shader.render_priority=1
+-		panel.material=shader
+-		mesh=panel
+-		cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+-		custom_aabb=AABB(Vector3.ONE*-15.,Vector3.ONE*30.)
+-		visible=false
+-
+-var light:Pulse
++var light:OmniLight3D
+ var light_time:=0.
+ var light_start:=0.
+ var elapsed:=0.
+@@ -144,7 +119,6 @@
+ 			light_time=0.
+ 			light_start=0.
+ 			light.light_energy=0.
+-			light.visible=false
+ var rng:=RandomNumberGenerator.new()
+ var last_debris:=-1.
+ var emitted:=PackedInt32Array()
+@@ -191,33 +165,16 @@
+ 		draw.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+ 		add_child(draw)
+ 	f.close()
+-	light=Pulse.new()
++	light=OmniLight3D.new()
++	light.light_color=Color(1.,.67,.31)
++	light.light_energy=0.
++	light.omni_range=15.
++	light.shadow_enabled=false
+ 	add_child(light)
+ 	for i in MAX_PUFFS:_free.append(Puff.new())
+ 	for i in MAX_SHARDS:_spare.append(Shard.new())
+ 	emitted.resize(Source.size())
+ 	reset()
+-	if DisplayServer.get_name()!="headless":
+-		RenderingServer.frame_pre_draw.connect(_warm_flash,CONNECT_ONE_SHOT)
+-
+-# Compile the transparent passes on the first garage frame. The zero
+-# intensity panel and fully transparent quads are invisible to the player.
+-func _warm_flash()->void:
+-	if not is_inside_tree():return
+-	if light.light_energy<=.001:
+-		light.extra_cull_margin=1500.
+-		light.visible=true
+-	for j in 4:
+-		if counts[j]!=0:continue
+-		arrays[j].set_instance_transform(0,Transform3D(Basis(right,up,-forward),front+forward*7.))
+-		arrays[j].set_instance_color(0,Color(0.,0.,0.,0.))
+-		arrays[j].visible_instance_count=1
+-	RenderingServer.frame_post_draw.connect(_end_warmup,CONNECT_ONE_SHOT)
+-
+-func _end_warmup()->void:
+-	light.extra_cull_margin=0.
+-	light.visible=light.light_energy>.001
+-	for j in 4:arrays[j].visible_instance_count=counts[j]
+ 
+ func reset()->void:
+ 	rng.seed=SEED
+@@ -252,7 +209,6 @@
+ 	for group in arrays:group.visible_instance_count=0
+ 	if light:
+ 		light.light_energy=0.
+-		light.visible=false
+ 		light.position=Vector3.ZERO
+ 
+ func _spray(amount:float)->int:
+@@ -283,7 +239,7 @@
+ 		item.v=item.v.lerp(target,drag)
+ 
+ func puff(p:Vector3,v:Vector3,tint:Color,a:float,span:float,size:float,life:float,kind:=-1,heat:=0.,
+-		source:=Source.OTHER,owner:=-1,age:=0.,noise:RandomNumberGenerator=rng,ridge:=Vector3.ZERO)->void:
++		source:=Source.OTHER,owner:=-1,age:=0.,noise:RandomNumberGenerator=rng)->void:
+ 	if life<=age or a<.007:return
+ 	var idx:=noise.randi_range(0,1) if kind<0 else kind
+ 	if idx<2 and LIMIT[idx]-_used[idx]<16 and LIMIT[1-idx]-_used[1-idx]>LIMIT[idx]-_used[idx]:
+@@ -309,7 +265,6 @@
+ 	item.heat=heat
+ 	item.source=source
+ 	item.owner=owner
+-	item.ridge=ridge
+ 	item.time=0.
+ 	if age>0.:_move_puff(item,age)
+ 	item.time=age
+@@ -323,7 +278,7 @@
+ 	mote.v=mote.v.lerp(TERMINAL,drag)
+ 	mote.left-=dt
+ 
+-func _spark(pos:Vector3,vel:Vector3,tint:Color,life:float,width:float,reach:float,water:=false,age:=0.,owner:=-1)->void:
++func _spark(pos:Vector3,vel:Vector3,tint:Color,life:float,width:float,reach:float,water:=false,age:=0.)->void:
+ 	if age>=life:return
+ 	if _spare.is_empty():
+ 		refused_shards+=1
+@@ -337,7 +292,6 @@
+ 	mote.w=width
+ 	mote.length=reach
+ 	mote.water=water
+-	mote.owner=owner
+ 	mote.contact=1.
+ 	if age>0.:_move_shard(mote,age)
+ 	if water and mote.p.y<=0. and mote.v.y<0.:
+@@ -383,7 +337,7 @@
+ 			var at:=Vector2(p.x,p.z)
+ 			var wet:bool=land.wet(at)
+ 			var y:=_floor_at(land,at,wet,center.y-2.29)
+-			if y<0. or absf(center.y-y)>4.4:continue
++			if absf(center.y-y)>4.4:continue
+ 			p.y=y+.16+radial.y
+ 			if wet:
+ 				var life:=rng.randf_range(.33,.55)
+@@ -428,17 +382,6 @@
+ 		puff(p,v,BLAZE.lerp(WHITE,rng.randf()*.82),.92,3.3,rng.randf_range(5.,9.),rng.randf_range(.44,.94),2,0.,Source.GLOW)
+ 		puff(p,v*1.17,ASH.lerp(DIRT,rng.randf()*.42),.91,1.9,rng.randf_range(4.,9.),rng.randf_range(2.2,5.),-1,.49,Source.BLAST)
+ 
+-func house_break(p:Vector3,extent:Vector3,axis:Vector3)->void:
+-	if p.distance_squared_to(front)>186.*186.:return
+-	var other:=axis.cross(Vector3.UP)
+-	var n:=_spray(16)
+-	for i in n:
+-		var angle:=TAU*i/n+rng.randf_range(-.15,.15)
+-		var outward:=axis*cos(angle)+other*sin(angle)
+-		var off:=axis*cos(angle)*extent.x+other*sin(angle)*extent.z
+-		var src:=p+off*.75+Vector3.UP*rng.randf_range(.38,extent.y*.44)
+-		puff(src,outward*rng.randf_range(.9,2.8)+Vector3.UP*.85,Color(.49,.42,.333),.51,1.28,3.27,1.36,-1,0.,Source.DEBRIS)
+-
+ func breakage(p:Vector3,kind:String)->void:
+ 	if elapsed-last_debris<.035 or p.distance_squared_to(front)>325.*325.:return
+ 	last_debris=elapsed
+@@ -474,9 +417,7 @@
+ 		tr.pipe=-tr.pipe
+ 		var vel:=mount.basis.z*dice.randf_range(1.34,1.9)+Vector3.UP*dice.randf_range(.3,.53)
+ 		vel+=tr.momentum*.12
+-		var port:=mount*pipe
+-		if port.y<=0.:continue
+-		puff(port,vel,SOOT,(.25+.14*strength)*fade,.38,dice.randf_range(1.46,1.91),
++		puff(mount*pipe,vel,SOOT,(.25+.14*strength)*fade,.38,dice.randf_range(1.46,1.91),
+ 				dice.randf_range(.82,1.08),-1,0.,Source.PIPE,id,age,dice)
+ 
+ func _fire(id:int,tr:Trail,base:Transform3D,dt:float,wreck_age:float)->void:
+@@ -499,101 +440,36 @@
+ 			puff(origin+_perturb(.32,.39+hot,dice),v,color,.92*strength,1.41,dice.randf_range(7.2,8.6),
+ 					dice.randf_range(5.1,6.1),-1,.06+.28*hot,Source.PLUME,id,age,dice)
+ 
+-# Thin secondary foam first, leaving reserve for shots and paired crests.
+-func _foam_room()->int:
+-	return mini(_free.size(),LIMIT[0]+LIMIT[1]-_used[0]-_used[1])
+-
+-# At the largest suspension slope a leading shoe is less than 2 m below
+-# the centre. Check the centre support too: a shoe can overhang the deck.
+-func _can_reach_water(land,p:Vector3)->bool:
+-	return p.y<2.4 and (not _has_height or land.height(Vector2(p.x,p.z))<2.4)
+-
+-# Snapshot depth tunes displacement, but cannot wet a dry corner.
+-func _immersion(land,at:Vector2,depth:float)->float:
+-	if not land.wet(at):return 0.
+-	var local:float=-land.height(at) if _has_height else .35
+-	var bite:=smoothstep(.025,.22,local)
+-	var strength:=.42+.58*smoothstep(.05,.95,lerpf(local,depth,.55))
+-	return bite*strength*(1.-smoothstep(1.28,2.58,depth))
+-
+-func _bow(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float,depth:float)->void:
+-	# Sample both leading shoes at the same distance, including in reverse.
+-	# Pitch, recoil, a pivot and repeated physics poses cannot pump the bow.
+-	var axis:=Vector3(base.basis.z.x,0.,base.basis.z.z).normalized()
+-	var run:=(base.origin-tr.pose.origin).dot(axis)
+-	var speed:=minf(absf(run)/span,14.)
+-	var drive:=smoothstep(.2,1.4,speed)*(.31+.69*smoothstep(.8,10.,speed))*fade
+-	if drive<.025:return
+-	var outlet:=tr.bow
+-	var dice:=outlet.noise
+-	outlet.remaining-=absf(run)
+-	while outlet.remaining<=0.:
+-		var t:=1.+outlet.remaining/absf(run)
+-		outlet.remaining+=(.31+.027*speed)*dice.randf_range(.88,1.12)/RATE[quality]
+-		var room:=_foam_room()
+-		if room<40:continue
+-		var mount:=tr.pose.interpolate_with(base,t)
+-		if not _can_reach_water(land,mount.origin):continue
+-		var lip:=dice.randf()<smoothstep(48.,142.,room)
+-		var drops:=(1.+quality)*smoothstep(56.,160.,_spare.size())
+-		var age:=dt*(1.-t)
+-		var ahead:=Vector3(mount.basis.z.x,0.,mount.basis.z.z).normalized()*signf(run)
+-		var nose:=mount.origin+ahead*2.79
+-		nose.y=.045
+-		for side in [-1.,1.]:
+-			var out:=ahead.cross(Vector3.UP)*float(side)
+-			var p:=nose+out*(GAUGE+.15)
+-			var power:=drive*_immersion(land,Vector2(p.x,p.z),depth)
+-			if power<.02:continue
+-			# Two swept half-crests meet just ahead of the hull. Check the
+-			# inner end separately on an oblique entry or along a bank.
+-			var crest:=nose+out*.71+ahead*.19
+-			var swell:=minf(power,drive*_immersion(land,Vector2(crest.x,crest.z),depth))
+-			if swell>.02:
+-				var life:=.17+.07*swell
+-				var roll:=ahead*(speed*.81)+out*.51+Vector3.UP*(4.9*life)
+-				puff(crest,roll,FOAM,.68*swell,1.84,2.32,life,-1,0.,Source.WAKE,id,age,dice,
+-						(out-ahead*.25).normalized())
+-			# A low breaking lip and fine, faster droplets at the outside edge.
+-			if lip:
+-				var life:=dice.randf_range(.21,.27)+.15*power
+-				var jet:=ahead*(speed*.4)+out*(1.5+1.55*power)+Vector3.UP*(4.9*life)
+-				puff(p,jet,SPRAY,.54*power,.34,.55+.47*power,life,-1,0.,Source.WAKE,id,age,dice)
+-			var detail:=sqrt(power*(1.-smoothstep(44.,88.,p.distance_to(front))))
+-			for j in roundi(drops*detail):
+-				var drop:=out*dice.randf_range(1.6,3.6)+ahead*speed*dice.randf_range(.18,.65)
+-				drop.y=dice.randf_range(1.25,2.5)+2.15*power
+-				_spark(p,drop,Color(.43,.54,.58)*detail,.62,.039,.095,true,age,id)
+-
+-func _contact(land,mount:Transform3D,id:int,side:float,sign_z:float,power:float,age:float,dice:RandomNumberGenerator,depth:float)->void:
++func _contact(land,mount:Transform3D,id:int,side:float,sign_z:float,power:float,age:float,dice:RandomNumberGenerator)->void:
+ 	var lateral:=mount.basis.x*side
+ 	var back:=mount.basis.z*sign_z
+-	var p:=mount*Vector3(side*(GAUGE+dice.randf_range(-.06,.15)),0.,sign_z*dice.randf_range(1.87,2.34))
+-	var at:=Vector2(p.x,p.z)
+-	var v:=lateral*dice.randf_range(.51,.86)+back*(.4+power*1.48)
+-	if land.wet(at):
+-		# Churn at the leaving end stays flat against the existing wake marks.
+-		if not _can_reach_water(land,mount.origin) or dice.randf()>=smoothstep(68.,158.,_foam_room()):return
+-		power*=_immersion(land,at,depth)
+-		p.y=.038
+-		var life:=.25+.1*power
+-		v.y=4.9*life
+-		var trail:=back+lateral*.38
+-		puff(p,v,SPRAY,.34*power,.76,1.62,life,-1,0.,Source.WAKE,id,age,dice,
+-				Vector3(trail.x,0.,trail.z).normalized())
+-	else:
+-		if _has_height:p.y=land.height(at)
+-		# wet() deliberately excludes the last 25 mm of water.
+-		if p.y<0.:return
+-		p.y+=dice.randf_range(.15,.26)
+-		v.y=dice.randf_range(.43,.86)
+-		var road:bool=_has_road and land.road(at)
+-		var tint:=DIRT.lerp(SMOKE,dice.randf_range(.025,.16) if road else dice.randf_range(0.,.06))
+-		puff(p,v,tint,(.12 if road else .26)*power,.56,1.22+1.46*power,
+-				dice.randf_range(1.12,1.51),-1,0.,Source.DUST,id,age,dice)
+-
+-func _tracks_at(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float,depth:float)->void:
+-	_bow(land,id,tr,base,dt,span,fade,depth)
++	# Sample the leaving and entering ends separately: they can straddle a bank.
++	for end in [1.,-1.]:
++		var p:=mount*Vector3(side*(GAUGE+dice.randf_range(-.06,.15)),0.,sign_z*end*dice.randf_range(1.87,2.34))
++		var at:=Vector2(p.x,p.z)
++		var wet:bool=land.wet(at)
++		if not wet and end<0.:continue
++		p.y=_floor_at(land,at,wet,p.y)
++		var v:=lateral*dice.randf_range(.51,.86)+back*(.4+power*1.48)
++		if wet:
++			p.y+=.075
++			var life:=dice.randf_range(.36,.53)+power*(.18 if end>0. else .08)
++			v.y=4.9*life
++			puff(p,v,SPRAY if end>0. else SMOKE,(.27+.34*power)*(.77 if end<0. else 1.),.72,
++					1.41+.66*power,life,-1,0.,Source.WAKE,id,age,dice)
++			if end<0. and dice.randf()<.35+.6*power:
++				var spray:=lateral*dice.randf_range(1.3,2.7)-back*power
++				spray.y=dice.randf_range(1.6,2.7)+power*1.93
++				_spark(p,spray,Color(.34,.44,.5),.77,.049,.165,true,age)
++		else:
++			p.y+=dice.randf_range(.15,.26)
++			v.y=dice.randf_range(.43,.86)
++			var road:bool=_has_road and land.road(at)
++			var tint:=DIRT.lerp(SMOKE,dice.randf_range(.025,.16) if road else dice.randf_range(0.,.06))
++			puff(p,v,tint,(.12 if road else .26)*power,.56,1.22+1.46*power,
++					dice.randf_range(1.12,1.51),-1,0.,Source.DUST,id,age,dice)
++
++func _tracks_at(land,id:int,tr:Trail,base:Transform3D,dt:float,span:float,fade:float)->void:
+ 	for i in 2:
+ 		var side:float=2.*i-1.
+ 		var shoe:=Vector3(side*GAUGE,0.,0.)
+@@ -611,7 +487,7 @@
+ 			outlet.remaining+=outlet.noise.randf_range(.71,1.16)/RATE[quality]
+ 			if power>.025:
+ 				var mount:=tr.pose.interpolate_with(base,fraction)
+-				_contact(land,mount,id,side,sign_z,power,dt*(1.-fraction),outlet.noise,depth)
++				_contact(land,mount,id,side,sign_z,power,dt*(1.-fraction),outlet.noise)
+ 
+ func _vehicle_emissions(dt:float,units:Array,land)->void:
+ 	_frame+=1
+@@ -646,9 +522,7 @@
+ 				if absf(travel_time-span)<.018:span=travel_time
+ 			tr.momentum=(delta/span).limit_length(14.)
+ 			tr.idle=0.
+-			if live and fade>0.:
+-				var depth:=maxf(0.,float(s.get("depth",0.0)))
+-				_tracks_at(land,id,tr,base,dt,span,fade,depth if depth>0. else maxf(0.,-base.origin.y))
++			if live and fade>0.:_tracks_at(land,id,tr,base,dt,span,fade)
+ 		else:
+ 			# Render can run faster than the fixed physics step.
+ 			tr.idle=0. if first else minf(.08,span)
+@@ -762,9 +636,7 @@
+ 	elapsed+=dt
+ 	light_time=maxf(0.,light_time-dt)
+ 	var attenuation:=1.-smoothstep(196.,220.,front.distance_to(light.global_position)) if light_time>0. else 0.
+-	var energy:=light_start*pow(light_time/.124,2.)*attenuation
+-	if light.visible or energy>.001:
+-		light.light_energy=energy if energy>.001 else 0.
++	light.light_energy=light_start*pow(light_time/.124,2.)*attenuation
+ 	for id in burning.keys():
+ 		if elapsed-float(burning[id])>=64.:burning.erase(id)
+ 	if dt<1.1:_pressure(land)
+@@ -848,15 +720,7 @@
+ 		var tint:=item.color
+ 		if item.heat>0.:tint=tint.lerp(Color(1.,.54,.194),clampf(1.-t/item.heat,0.,1.))
+ 		tint.a=alpha*smoothstep(_clip,maxf(_clip+.13,diameter*.26),item.depth)
+-		if item.ridge!=Vector3.ZERO:
+-			# Project the tangent like a tracer. A crest seen exactly end-on
+-			# has no width and would submit a singular transform.
+-			var rim:=item.ridge-(item.p-front)*(item.ridge.dot(forward)/item.depth)
+-			if rim.length_squared()<.001:continue
+-			rim=rim.limit_length(1.1)*diameter
+-			_card(item.idx,item.p,rim,rim.cross(forward)*.19,tint)
+-		else:
+-			_billboard(item.idx,item.p,diameter,item.angle+item.spin*item.time,tint)
++		_billboard(item.idx,item.p,diameter,item.angle+item.spin*item.time,tint)
+ 
+ func tick(dt:float,cam:Camera3D,units:Array,clouds:Array,shells:Array,land,optic:bool)->void:
+ 	if arrays.size()!=4:return
+@@ -883,9 +747,5 @@
+ 	_draw_puffs()
+ 	for mote in shards:
+ 		var alpha:=mote.contact*smoothstep(.0,.6,mote.left/mote.life)
+-		if mote.water and mote.owner>=0:
+-			alpha*=smoothstep(0.,.035,mote.life-mote.left)
+-			if mote.owner==0 and _scope>0.:
+-				alpha*=1.-.97*_scope*(1.-smoothstep(2.,9.,mote.p.distance_to(front)))
+ 		_stream(mote.p,mote.v,mote.w,mote.length,Color(mote.c,alpha))
+ 	for i in 4:arrays[i].visible_instance_count=counts[i]
+--- a/ThunderFord/vfx/pulse.gdshader
++++ /dev/null
+@@ -1,26 +0,0 @@
+-shader_type spatial;
+-render_mode unshaded, cull_disabled, depth_test_disabled, depth_draw_never, fog_disabled, blend_add;
+-uniform sampler2D zmap : hint_depth_texture, filter_nearest, repeat_disable;
+-uniform float power;
+-varying vec3 source;
+-void vertex(){
+-	source=(MODELVIEW_MATRIX*vec4(0.,0.,0.,1.)).xyz;
+-	POSITION=vec4(VERTEX.xy,1.,1.);
+-}
+-void fragment(){
+-	float z=textureLod(zmap,SCREEN_UV,0.).r;
+-	#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+-		vec3 ndc=vec3(SCREEN_UV,z)*2.-1.;
+-	#else
+-		vec3 ndc=vec3(SCREEN_UV*2.-1.,z);
+-	#endif
+-	vec4 q=INV_PROJECTION_MATRIX*vec4(ndc,1.);
+-	vec3 pos=q.xyz/max(q.w,.000001);
+-	vec3 vec=source-pos;
+-	vec3 surf=cross(dFdx(pos),dFdy(pos));
+-	float r2=dot(vec,vec);
+-	float n_dot_l=abs(dot(surf,vec))*inversesqrt(max(dot(surf,surf)*r2,1e-12));
+-	float glow=power*(1.-smoothstep(40.,225.,r2))*(.21+.79*min(n_dot_l,1.))/(2.5+r2);
+-	ALBEDO=vec3(1.,.54,.175)*min(.83,glow);
+-	ALPHA=step(.000001,z);
+-}
+--- a/verify.py
++++ b/verify.py
+@@ -18,10 +18,6 @@
+ 
+ # Команда (относительно res://), обязательный фрагмент журнала.
+ CORE = [
+-    ("lab/feedback --test-logic", "FEEDBACK "),
+-    ("lab/wake_check --test-logic", "WAKE "),
+-    ("lab/hud_feedback --test-logic", "HUD FEEDBACK "),
+-    ("lab/death_tail --test-logic", "DEATH "),
+     ("lab/emblem --check", "EMBLEM "),
+     ("lab/flow", "FLOW "),
+     ("lab/engage", "ENGAGEMENT "),

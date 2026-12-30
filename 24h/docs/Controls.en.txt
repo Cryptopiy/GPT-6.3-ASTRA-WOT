@@ -1,0 +1,13 @@
+THUNDER FORD - Windows x64
+Launch ThunderFord-EN.exe. Use Tab to choose the Swift or the heavier Boar. Select with 1-4 or W/S. Start with 4 then Enter. Press F1 to see all controls, Esc to pause or go back.
+
+1. Cross the river and hold the north end for nine seconds.
+2. Keep the square clear through three waves or until time runs out.
+3. Advance from the orchard to the elevator. Take all three points in order, eight seconds each.
+4. Practice against three fixed and two moving targets. Unlimited ammo and no return fire.
+
+W/S drive, A/D steer, Space brakes. Mouse aims, LMB shoots, RMB or Shift toggles sights, wheel zooms. C is free look. Home lines up the view with the gun. Wait for the aiming ring to reach the target. Lead moving tanks. Use 1 for AP or 2 for HE. V switches range correction and Page Up/Down set range manually. Q deploys smoke. Press F to put out a fire, then stop and press R to repair. R again cancels. X shows damage, Z changes view. H toggles tips, F3 shows FPS and F11 toggles fullscreen.
+
+Open M to plan a route before a mission or check the live map in battle. Click for a destination or Ctrl-click to add waypoints (four total). Shift-click sends your ally. RMB clears the plan. Drag, scroll and press Space to pan, zoom and recenter. You still drive the tank. The map does not pause combat.
+
+Esc then X opens the hit log. Select Outgoing with Tab. A/D browse hits, W/S select modules. Space replays a path. G switches to the 3D cutaway. Drag to rotate and use the wheel to zoom. Damage depends on what the shell actually strikes. Use low graphics quality on slower GPUs.

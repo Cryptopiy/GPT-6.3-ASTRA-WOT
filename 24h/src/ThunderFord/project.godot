@@ -1,0 +1,41 @@
+; ThunderFord / Гром за рекой
+config_version=5
+
+[application]
+run/main_scene="res://deployment.tscn"
+
+config/name="Гром за рекой"
+config/version="0.3.0"
+config/use_custom_user_dir=true
+config/custom_user_dir_name="ThunderFord"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+config/icon="res://interface/start/emblem.png"
+config/windows_native_icon="res://interface/start/emblem.ico"
+boot_splash/show_image=true
+boot_splash/image="res://interface/start/launch.png"
+boot_splash/stretch_mode=0
+boot_splash/use_filter=true
+boot_splash/minimum_display_time=0
+boot_splash/bg_color=Color(0.036,0.045,0.045,1)
+
+[display]
+
+window/size/viewport_width=1440
+window/size/viewport_height=810
+window/size/window_width_override=1280
+window/size/window_height_override=720
+window/size/resizable=true
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+window/energy_saving/keep_screen_on=false
+
+[physics]
+common/physics_ticks_per_second=60
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+anti_aliasing/quality/msaa_3d=0
+textures/default_filters/anisotropic_filtering_level=2
+lights_and_shadows/directional_shadow/size=2048
+environment/defaults/default_clear_color=Color(0.21, 0.235, 0.25, 1)
